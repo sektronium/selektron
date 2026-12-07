@@ -1,0 +1,194 @@
+# selektron — composite GitHub Action (root)
+#
+# Zero Python on the runner: downloads only the static musl binary plus
+# SHA256SUMS.txt from the release matching this Action's own ref,
+# verifies the SHA-256 hash locally, and runs the CLI.
+#
+# Name-agnostic: the release is resolved from github.action_repository /
+# github.action_ref, so a future rename of the repository does not require
+# rewriting the download logic.
+#
+# Inputs reach run: steps EXCLUSIVELY via env: — never interpolated into
+# run: blocks. Third-party Actions are not used by this file at all.
+#
+# Deviation from the Documento Norteador §6.1, recorded: the PDF describes
+# the Action accepting server-command + server-url together to spawn a
+# local HTTP server on 127.0.0.1. The coordination contract (CONTRACT.md,
+# which governs on disagreement) defines the CLI transport selector as
+# exclusive — --server-command OR --server-url — so this Action passes
+# through exactly one transport selector and fails closed (exit 4) when
+# both or neither are given. No background server is spawned by the
+# Action in v0.1.0: --server-command runs the server as a stdio child
+# process of the CLI itself, and --server-url talks to an already-running
+# server.
+name: "selektron MCP audit"
+description: "Run selektron (deterministic MCP audit, policy containment, SSRF protection) against an MCP server and emit SARIF."
+author: "sektronium"
+
+inputs:
+  server-command:
+    description: "Command (split on whitespace) that starts the MCP server on stdio, e.g. './my-mcp-server'. Mutually exclusive with server-url: set exactly one of server-command / server-url."
+    required: false
+    default: ""
+  server-url:
+    description: "URL of an already-running MCP server (Streamable HTTP or Legacy HTTP+SSE), e.g. 'http://127.0.0.1:8080/mcp'. Mutually exclusive with server-command."
+    required: false
+    default: ""
+  server-headers-env:
+    description: "Comma-separated names of environment variables holding sensitive headers, passed to the CLI as repeated --header-env flags. Header values are never logged; they are read only from the named environment variables."
+    required: false
+    default: ""
+  policy:
+    description: "Path to the policy file (policy_version 1). Required for audit mode."
+    required: false
+    default: "policy.json"
+  manifest:
+    description: "Path to the pinned tool manifest (manifest_version 1) produced by 'selektron intake'. Required for audit mode."
+    required: false
+    default: "manifest.json"
+  out-dir:
+    description: "Directory where the CLI writes decisions.jsonl, findings.json, report.md and results.sarif."
+    required: false
+    default: "selektron-out"
+  fail-on:
+    description: "Fail the step when a finding at or above this level is reported: error, high, medium, low, or never."
+    required: false
+    default: "high"
+  fail-on-change:
+    description: "Intake mode only: exit non-zero when the manifest drifts (maps to 'selektron intake --fail-on-change')."
+    required: false
+    default: "false"
+  mode:
+    description: "'audit' (default) runs 'selektron audit'; 'intake' runs 'selektron intake' and writes/compares the pin manifest."
+    required: false
+    default: "audit"
+  sarif-category:
+    description: "SARIF category used when the calling workflow uploads results.sarif to Code Scanning. The CLI itself takes no such flag; this input is a label for the caller."
+    required: false
+    default: "selektron"
+  binary-path:
+    description: "Optional path to a locally built selektron binary. When set, the release download is skipped (used by audit-demo.yml before any release exists)."
+    required: false
+    default: ""
+
+outputs:
+  sarif:
+    description: "Path to the SARIF report written by the audit run."
+    value: ${{ steps.run.outputs.sarif }}
+  out-dir:
+    description: "Output directory used by the run."
+    value: ${{ steps.run.outputs.out-dir }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve selektron binary
+      id: binary
+      shell: bash
+      env:
+        INPUT_BINARY_PATH: ${{ inputs.binary-path }}
+        ACTION_REPOSITORY: ${{ github.action_repository }}
+        ACTION_REF: ${{ github.action_ref }}
+      run: |
+        set -euo pipefail
+        if [ -n "${INPUT_BINARY_PATH}" ]; then
+          if [ ! -x "${INPUT_BINARY_PATH}" ]; then
+            echo "::error::binary-path '${INPUT_BINARY_PATH}' is not an executable file."
+            exit 4
+          fi
+          echo "path=${INPUT_BINARY_PATH}" >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
+        # Release downloads only work when this Action is referenced by a
+        # tag (e.g. sektronium/selektron@v0.1.0). A branch ref has no
+        # matching release asset; fail closed instead of guessing a tag.
+        tag="${ACTION_REF#refs/tags/}"
+        if [ "${tag}" = "${ACTION_REF}" ]; then
+          echo "::error::This Action must be referenced by a release tag (e.g. sektronium/selektron@v0.1.0); ref '${ACTION_REF}' has no matching release. Use binary-path to point at a locally built binary instead."
+          exit 4
+        fi
+        bin_dir="${RUNNER_TEMP}/selektron-bin"
+        mkdir -p "${bin_dir}"
+        base_url="https://github.com/${ACTION_REPOSITORY}/releases/download/${tag}"
+        curl -fsSL -o "${bin_dir}/selektron-x86_64-unknown-linux-musl" "${base_url}/selektron-x86_64-unknown-linux-musl"
+        curl -fsSL -o "${bin_dir}/SHA256SUMS.txt" "${base_url}/SHA256SUMS.txt"
+        (cd "${bin_dir}" && grep -F " selektron-x86_64-unknown-linux-musl" SHA256SUMS.txt | sha256sum -c -)
+        chmod +x "${bin_dir}/selektron-x86_64-unknown-linux-musl"
+        echo "path=${bin_dir}/selektron-x86_64-unknown-linux-musl" >> "${GITHUB_OUTPUT}"
+
+    - name: Run selektron
+      id: run
+      shell: bash
+      env:
+        SELEKTRON_BIN: ${{ steps.binary.outputs.path }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_SERVER_COMMAND: ${{ inputs.server-command }}
+        INPUT_SERVER_URL: ${{ inputs.server-url }}
+        INPUT_SERVER_HEADERS_ENV: ${{ inputs.server-headers-env }}
+        INPUT_POLICY: ${{ inputs.policy }}
+        INPUT_MANIFEST: ${{ inputs.manifest }}
+        INPUT_OUT_DIR: ${{ inputs.out-dir }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_FAIL_ON_CHANGE: ${{ inputs.fail-on-change }}
+      run: |
+        set -euo pipefail
+        if [ "${INPUT_MODE}" != "audit" ] && [ "${INPUT_MODE}" != "intake" ]; then
+          echo "::error::mode must be 'audit' or 'intake'."
+          exit 4
+        fi
+        if [ -n "${INPUT_SERVER_COMMAND}" ] && [ -n "${INPUT_SERVER_URL}" ]; then
+          echo "::error::Set exactly one of server-command / server-url, not both."
+          exit 4
+        fi
+        if [ -z "${INPUT_SERVER_COMMAND}" ] && [ -z "${INPUT_SERVER_URL}" ]; then
+          echo "::error::Set exactly one of server-command (stdio server) or server-url (running HTTP server)."
+          exit 4
+        fi
+        mkdir -p "${INPUT_OUT_DIR}"
+        args=()
+        if [ -n "${INPUT_SERVER_COMMAND}" ]; then
+          # server-command is split on whitespace only. Commands needing
+          # quoting or shell features are not supported here; use
+          # server-url against an already-running server instead.
+          read -r -a server_cmd <<< "${INPUT_SERVER_COMMAND}"
+          args+=(--server-command "${server_cmd[@]}")
+        else
+          args+=(--server-url "${INPUT_SERVER_URL}")
+        fi
+        if [ -n "${INPUT_SERVER_HEADERS_ENV}" ]; then
+          IFS=',' read -r -a header_names <<< "${INPUT_SERVER_HEADERS_ENV}"
+          for name in "${header_names[@]}"; do
+            name="${name//[[:space:]]/}"
+            if [ -n "${name}" ]; then
+              args+=(--header-env "${name}")
+            fi
+          done
+        fi
+        if [ "${INPUT_MODE}" = "audit" ]; then
+          if [ -z "${INPUT_POLICY}" ] || [ -z "${INPUT_MANIFEST}" ]; then
+            echo "::error::Audit mode requires policy and manifest inputs."
+            exit 4
+          fi
+          args=(audit "${args[@]}" --policy "${INPUT_POLICY}" --manifest "${INPUT_MANIFEST}" --out "${INPUT_OUT_DIR}" --fail-on "${INPUT_FAIL_ON}")
+        else
+          args=(intake "${args[@]}" --out "${INPUT_OUT_DIR}")
+          if [ -n "${INPUT_POLICY}" ]; then
+            args+=(--policy "${INPUT_POLICY}")
+          fi
+          if [ "${INPUT_FAIL_ON_CHANGE}" = "true" ]; then
+            args+=(--fail-on-change)
+          fi
+        fi
+        # Capture the CLI exit code so the summary and outputs are still
+        # produced when the audit finds violations (exit 1) or drift
+        # (exit 2); the step then exits with that same code.
+        set +e
+        "${SELEKTRON_BIN}" "${args[@]}"
+        rc=$?
+        set -e
+        if [ -f "${INPUT_OUT_DIR}/report.md" ]; then
+          cat "${INPUT_OUT_DIR}/report.md" >> "${GITHUB_STEP_SUMMARY}"
+        fi
+        echo "sarif=${INPUT_OUT_DIR}/results.sarif" >> "${GITHUB_OUTPUT}"
+        echo "out-dir=${INPUT_OUT_DIR}" >> "${GITHUB_OUTPUT}"
+        exit "${rc}"

@@ -1,0 +1,17 @@
+[package]
+name = "selektron-probe"
+version = "0.1.0"
+edition = "2021"
+
+# Detached bench harness: NOT a workspace member (exactly 3 crates in the
+# selektron workspace). Built by benches/vs_python.sh into a temp dir with
+# __SELEKTRON_CORE_PATH__ replaced by the absolute repo path.
+
+[workspace]
+
+[dependencies]
+selektron-core = { path = "__SELEKTRON_CORE_PATH__" }
+serde_json = "=1.0.157"
+
+[profile.release]
+lto = true

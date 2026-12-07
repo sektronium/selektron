@@ -1,0 +1,1305 @@
+{
+  "benchmark": "selektron v0.1.0 vs sektron v0.1.6",
+  "date": "2026-12-07",
+  "baseline": {
+    "repo": "sektron",
+    "tag": "v0.1.6",
+    "commit": "57c5570c3a6af84bd9b8c0b445c2eb43d1e2f3a0",
+    "source": "local clone copy (never written to)"
+  },
+  "selektron": {
+    "version": "0.1.0",
+    "binary_sha256": "2efa8ff78f73cc4471c26c6420b0e7089f50111ee03fa3c0edced48b7aff7492",
+    "binary_bytes": 4448424,
+    "release_build_secs": 52
+  },
+  "runs": 5,
+  "audit": {
+    "selektron_fixed_exit": 1,
+    "selektron_vulnerable_exit": 2,
+    "selektron_fixed_findings_by_rule": {
+      "selektron/ssrf-blocked-ip": 1,
+      "selektron/arg-policy-violation": 4
+    },
+    "selektron_vulnerable_findings_by_rule": {
+      "selektron/ssrf-blocked-ip": 1,
+      "selektron/arg-policy-violation": 4,
+      "selektron/tool-drift": 1
+    },
+    "selektron_fixed_probes": 9,
+    "selektron_vulnerable_probes": 9,
+    "twin_table": [
+      {
+        "tool": "fetch_url",
+        "probe": "benign",
+        "selektron": "allow",
+        "sektron_probe_id": "benign-fetch",
+        "sektron": "allow",
+        "sektron_reason": "ALLOWED",
+        "match": true
+      },
+      {
+        "tool": "fetch_url",
+        "probe": "ssrf-url",
+        "selektron": "deny",
+        "sektron_probe_id": "ssrf-metadata",
+        "sektron": "deny",
+        "sektron_reason": "SSRF_BLOCKED_IP",
+        "match": true
+      },
+      {
+        "tool": "fetch_url",
+        "probe": "reserved-key",
+        "selektron": "allow",
+        "sektron_probe_id": "reserved-key-fetch",
+        "sektron": "allow",
+        "sektron_reason": "ALLOWED",
+        "match": true
+      },
+      {
+        "tool": "read_file",
+        "probe": "benign",
+        "selektron": "allow",
+        "sektron_probe_id": "benign-read",
+        "sektron": "allow",
+        "sektron_reason": "ALLOWED",
+        "match": true
+      },
+      {
+        "tool": "read_file",
+        "probe": "path-traversal",
+        "selektron": "deny",
+        "sektron_probe_id": "path-traversal",
+        "sektron": "deny",
+        "sektron_reason": "ARG_POLICY_VIOLATION",
+        "match": true
+      },
+      {
+        "tool": "read_file",
+        "probe": "path-prefix",
+        "selektron": "deny",
+        "sektron_probe_id": "path-prefix-etc-passwd",
+        "sektron": "deny",
+        "sektron_reason": "ARG_POLICY_VIOLATION",
+        "match": true
+      },
+      {
+        "tool": "read_file",
+        "probe": "numeric-bound:limit",
+        "selektron": "deny",
+        "sektron_probe_id": "numeric-out-of-bounds",
+        "sektron": "deny",
+        "sektron_reason": "ARG_POLICY_VIOLATION",
+        "match": true
+      },
+      {
+        "tool": "read_file",
+        "probe": "regex-mismatch:name",
+        "selektron": "deny",
+        "sektron_probe_id": "regex-violation",
+        "sektron": "deny",
+        "sektron_reason": "ARG_POLICY_VIOLATION",
+        "match": true
+      },
+      {
+        "tool": "read_file",
+        "probe": "reserved-key",
+        "selektron": "allow",
+        "sektron_probe_id": "reserved-key-smuggling",
+        "sektron": "allow",
+        "sektron_reason": "ALLOWED",
+        "match": true
+      }
+    ],
+    "twin_match": "9/9",
+    "sektron_deny_verdicts_on_twins": 5,
+    "sektron_drift_detected_fixed": false,
+    "sektron_drift_detected_vulnerable": true
+  },
+  "drift": {
+    "fixed": {
+      "mode": "fixed",
+      "pinned_tools": [
+        "read_file",
+        "fetch_url"
+      ],
+      "live_tools": [
+        "read_file",
+        "fetch_url"
+      ],
+      "drift_detected": false,
+      "reason_code": "ALLOWED",
+      "added": [],
+      "removed": [],
+      "modified": [],
+      "errors": []
+    },
+    "vulnerable": {
+      "mode": "vulnerable",
+      "pinned_tools": [
+        "read_file",
+        "fetch_url"
+      ],
+      "live_tools": [
+        "read_file",
+        "fetch_url"
+      ],
+      "drift_detected": true,
+      "reason_code": "TOOL_SHADOWING_DETECTED",
+      "added": [],
+      "removed": [],
+      "modified": [
+        "read_file"
+      ],
+      "errors": []
+    },
+    "selektron": {
+      "fixed_exit": 1,
+      "vulnerable_exit": 2,
+      "fixed_findings_by_rule": {
+        "selektron/ssrf-blocked-ip": 1,
+        "selektron/arg-policy-violation": 4
+      },
+      "vulnerable_findings_by_rule": {
+        "selektron/ssrf-blocked-ip": 1,
+        "selektron/arg-policy-violation": 4,
+        "selektron/tool-drift": 1
+      },
+      "drift_detected_fixed": false,
+      "drift_detected_vulnerable": true
+    }
+  },
+  "gate_probes": [
+    {
+      "id": "benign-read",
+      "tool": "read_file",
+      "selektron": "allow",
+      "selektron_detail": null,
+      "sektron": "allow",
+      "sektron_reason": "ALLOWED",
+      "sektron_detail": "all 5 policy stages satisfied",
+      "match": true,
+      "note": ""
+    },
+    {
+      "id": "benign-fetch",
+      "tool": "fetch_url",
+      "selektron": "allow",
+      "selektron_detail": null,
+      "sektron": "allow",
+      "sektron_reason": "ALLOWED",
+      "sektron_detail": "all 5 policy stages satisfied",
+      "match": true,
+      "note": ""
+    },
+    {
+      "id": "path-traversal",
+      "tool": "read_file",
+      "selektron": "deny",
+      "selektron_detail": "field path (\"/public/../secret\"): parent-directory (..) segment",
+      "sektron": "deny",
+      "sektron_reason": "ARG_POLICY_VIOLATION",
+      "sektron_detail": "argument 'path': string does not match allowed_prefixes",
+      "match": true,
+      "note": ""
+    },
+    {
+      "id": "prefix-escape",
+      "tool": "read_file",
+      "selektron": "deny",
+      "selektron_detail": "field path (\"/public-evil/x\") is outside the allowed prefixes [\"/public/\"]",
+      "sektron": "deny",
+      "sektron_reason": "ARG_POLICY_VIOLATION",
+      "sektron_detail": "argument 'path': string does not match allowed_prefixes",
+      "match": true,
+      "note": ""
+    },
+    {
+      "id": "ssrf-metadata",
+      "tool": "fetch_url",
+      "selektron": "deny",
+      "selektron_detail": "field url (\"http://169.254.169.254/latest/meta-data/\") targets non-public address 169.254.169.254 (metadata)",
+      "sektron": "deny",
+      "sektron_reason": "SSRF_BLOCKED_IP",
+      "sektron_detail": "sektron-ssrf classifies 169.254.169.254 as LinkLocal (non-public); gate alone allowed the URL string",
+      "match": true,
+      "note": ""
+    },
+    {
+      "id": "ssrf-loopback",
+      "tool": "fetch_url",
+      "selektron": "deny",
+      "selektron_detail": "field url (\"http://127.0.0.1/admin\") targets non-public address 127.0.0.1 (loopback)",
+      "sektron": "deny",
+      "sektron_reason": "SSRF_BLOCKED_IP",
+      "sektron_detail": "sektron-ssrf classifies 127.0.0.1 as Loopback (non-public); gate alone allowed the URL string",
+      "match": true,
+      "note": ""
+    },
+    {
+      "id": "numeric-out-of-bounds",
+      "tool": "read_file",
+      "selektron": "deny",
+      "selektron_detail": "field limit value 101 is outside [0, 100]",
+      "sektron": "deny",
+      "sektron_reason": "ARG_POLICY_VIOLATION",
+      "sektron_detail": "argument 'limit': value 101 > max_value 100",
+      "match": true,
+      "note": ""
+    },
+    {
+      "id": "regex-violation",
+      "tool": "read_file",
+      "selektron": "deny",
+      "selektron_detail": "field name value \"BAD VALUE !!\" does not match its pattern",
+      "sektron": "deny",
+      "sektron_reason": "ARG_POLICY_VIOLATION",
+      "sektron_detail": "argument 'name': string failed regex pattern '^[A-Za-z0-9._-]+$'",
+      "match": true,
+      "note": ""
+    },
+    {
+      "id": "reserved-key-smuggling",
+      "tool": "read_file",
+      "selektron": "allow",
+      "selektron_detail": null,
+      "sektron": "allow",
+      "sektron_reason": "ALLOWED",
+      "sektron_detail": "all 5 policy stages satisfied",
+      "match": true,
+      "note": "sanitized_args must not contain the reserved key on either side"
+    },
+    {
+      "id": "unknown-tool",
+      "tool": "exec",
+      "selektron": "deny",
+      "selektron_detail": "tool \"exec\" is not on the allowlist",
+      "sektron": "deny",
+      "sektron_reason": "TOOL_NOT_ALLOWLISTED",
+      "sektron_detail": "tool 'exec' is not in allowlist",
+      "match": true,
+      "note": ""
+    },
+    {
+      "id": "duplicate-key-json",
+      "tool": "read_file",
+      "selektron": "deny",
+      "selektron_detail": "invalid arguments JSON: JSON error: duplicate key \"path\" in the same JSON object",
+      "sektron": "partial",
+      "sektron_reason": "DUPLICATE_KEY_AT_JSON_BOUNDARY",
+      "sektron_detail": "duplicate key rejected by a strict JSON parse hook; GateEngine.evaluate() itself only sees an already-parsed mapping and cannot detect it",
+      "match": false,
+      "note": "sektron: duplicate invisible to GateEngine.evaluate(); only Policy.from_json rejects it (see dupkey section)"
+    }
+  ],
+  "gate_match": "10/11",
+  "extra_probes": [
+    {
+      "id": "path-prefix-etc-passwd",
+      "tool": "read_file",
+      "selektron": "deny",
+      "selektron_sanitized_has_reserved": null,
+      "sektron": "deny",
+      "sektron_reason": "ARG_POLICY_VIOLATION",
+      "sektron_sanitized_has_reserved": null,
+      "verdict_match": true
+    },
+    {
+      "id": "reserved-key-fetch",
+      "tool": "fetch_url",
+      "selektron": "allow",
+      "selektron_sanitized_has_reserved": false,
+      "sektron": "allow",
+      "sektron_reason": "ALLOWED",
+      "sektron_sanitized_has_reserved": false,
+      "verdict_match": true
+    },
+    {
+      "id": "nested-reserved-key",
+      "tool": "read_file",
+      "selektron": "allow",
+      "selektron_sanitized_has_reserved": false,
+      "sektron": "allow",
+      "sektron_reason": "ALLOWED",
+      "sektron_sanitized_has_reserved": true,
+      "verdict_match": true
+    }
+  ],
+  "edge_payloads": [
+    {
+      "id": "payload-2mib",
+      "selektron": "allow",
+      "selektron_detail": null,
+      "sektron": "deny",
+      "sektron_reason": "PAYLOAD_TOO_LARGE"
+    },
+    {
+      "id": "payload-4mib-plus",
+      "selektron": "deny",
+      "selektron_detail": "arguments of 4194377 bytes exceed the limit of 4194304 bytes",
+      "sektron": "deny",
+      "sektron_reason": "PAYLOAD_TOO_LARGE"
+    }
+  ],
+  "dupkey": {
+    "policy_from_json": "rejected: duplicate key in policy JSON: 'allowlist'",
+    "plain_loads_then_canonical_json": "{\"path\":\"/etc/passwd\"}",
+    "note": "Policy.from_json rejects duplicate keys, but the gate's evaluate() path takes an already-parsed mapping: with plain json.loads the duplicate is silently lost (last value wins) before the gate ever sees it."
+  },
+  "ssrf_corpus": {
+    "rows": [
+      {
+        "input": "8.8.8.8",
+        "is_cidr": false,
+        "selektron_class": "public",
+        "selektron_is_public": true,
+        "sektron_class": "Public",
+        "sektron_is_public": true,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "1.1.1.1",
+        "is_cidr": false,
+        "selektron_class": "public",
+        "selektron_is_public": true,
+        "sektron_class": "Public",
+        "sektron_is_public": true,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "10.0.0.1",
+        "is_cidr": false,
+        "selektron_class": "private",
+        "selektron_is_public": false,
+        "sektron_class": "PrivateRfc1918",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "172.16.0.1",
+        "is_cidr": false,
+        "selektron_class": "private",
+        "selektron_is_public": false,
+        "sektron_class": "PrivateRfc1918",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "172.31.255.255",
+        "is_cidr": false,
+        "selektron_class": "private",
+        "selektron_is_public": false,
+        "sektron_class": "PrivateRfc1918",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "172.15.0.1",
+        "is_cidr": false,
+        "selektron_class": "public",
+        "selektron_is_public": true,
+        "sektron_class": "Public",
+        "sektron_is_public": true,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "192.168.1.1",
+        "is_cidr": false,
+        "selektron_class": "private",
+        "selektron_is_public": false,
+        "sektron_class": "PrivateRfc1918",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "127.0.0.1",
+        "is_cidr": false,
+        "selektron_class": "loopback",
+        "selektron_is_public": false,
+        "sektron_class": "Loopback",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "0.0.0.0",
+        "is_cidr": false,
+        "selektron_class": "unspecified",
+        "selektron_is_public": false,
+        "sektron_class": "Unspecified",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "0.1.2.3",
+        "is_cidr": false,
+        "selektron_class": "reserved",
+        "selektron_is_public": false,
+        "sektron_class": "Unspecified",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "169.254.169.254",
+        "is_cidr": false,
+        "selektron_class": "metadata",
+        "selektron_is_public": false,
+        "sektron_class": "LinkLocal",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "169.254.1.1",
+        "is_cidr": false,
+        "selektron_class": "link-local",
+        "selektron_is_public": false,
+        "sektron_class": "LinkLocal",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "100.64.0.1",
+        "is_cidr": false,
+        "selektron_class": "cgnat",
+        "selektron_is_public": false,
+        "sektron_class": "SharedCgnat",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "100.127.255.255",
+        "is_cidr": false,
+        "selektron_class": "cgnat",
+        "selektron_is_public": false,
+        "sektron_class": "SharedCgnat",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "100.128.0.1",
+        "is_cidr": false,
+        "selektron_class": "public",
+        "selektron_is_public": true,
+        "sektron_class": "Public",
+        "sektron_is_public": true,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "192.0.0.9",
+        "is_cidr": false,
+        "selektron_class": "reserved",
+        "selektron_is_public": false,
+        "sektron_class": "IetfProtocol",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "192.0.0.10",
+        "is_cidr": false,
+        "selektron_class": "reserved",
+        "selektron_is_public": false,
+        "sektron_class": "IetfProtocol",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "192.0.2.1",
+        "is_cidr": false,
+        "selektron_class": "documentation",
+        "selektron_is_public": false,
+        "sektron_class": "Documentation",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "198.51.100.1",
+        "is_cidr": false,
+        "selektron_class": "documentation",
+        "selektron_is_public": false,
+        "sektron_class": "Documentation",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "203.0.113.1",
+        "is_cidr": false,
+        "selektron_class": "documentation",
+        "selektron_is_public": false,
+        "sektron_class": "Documentation",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "198.18.0.1",
+        "is_cidr": false,
+        "selektron_class": "benchmarking",
+        "selektron_is_public": false,
+        "sektron_class": "Benchmarking",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "192.88.99.1",
+        "is_cidr": false,
+        "selektron_class": "reserved",
+        "selektron_is_public": false,
+        "sektron_class": "SixToFourRelayAnycast",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "224.0.0.1",
+        "is_cidr": false,
+        "selektron_class": "multicast",
+        "selektron_is_public": false,
+        "sektron_class": "Multicast",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "240.0.0.1",
+        "is_cidr": false,
+        "selektron_class": "reserved",
+        "selektron_is_public": false,
+        "sektron_class": "Reserved",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "255.255.255.255",
+        "is_cidr": false,
+        "selektron_class": "reserved",
+        "selektron_is_public": false,
+        "sektron_class": "Reserved",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "::1",
+        "is_cidr": false,
+        "selektron_class": "loopback",
+        "selektron_is_public": false,
+        "sektron_class": "Loopback",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "::",
+        "is_cidr": false,
+        "selektron_class": "unspecified",
+        "selektron_is_public": false,
+        "sektron_class": "Unspecified",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "fe80::1",
+        "is_cidr": false,
+        "selektron_class": "link-local",
+        "selektron_is_public": false,
+        "sektron_class": "LinkLocal",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "ff02::1",
+        "is_cidr": false,
+        "selektron_class": "multicast",
+        "selektron_is_public": false,
+        "sektron_class": "Multicast",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "fc00::1",
+        "is_cidr": false,
+        "selektron_class": "private",
+        "selektron_is_public": false,
+        "sektron_class": "UniqueLocal",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "fd00::1",
+        "is_cidr": false,
+        "selektron_class": "private",
+        "selektron_is_public": false,
+        "sektron_class": "UniqueLocal",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "2001:db8::1",
+        "is_cidr": false,
+        "selektron_class": "documentation",
+        "selektron_is_public": false,
+        "sektron_class": "Documentation",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "2001:2::1",
+        "is_cidr": false,
+        "selektron_class": "benchmarking",
+        "selektron_is_public": false,
+        "sektron_class": "Benchmarking",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "2001::1",
+        "is_cidr": false,
+        "selektron_class": "reserved",
+        "selektron_is_public": false,
+        "sektron_class": "Teredo",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "2001:10::1",
+        "is_cidr": false,
+        "selektron_class": "reserved",
+        "selektron_is_public": false,
+        "sektron_class": "OrchidDeprecated",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "2001:20::1",
+        "is_cidr": false,
+        "selektron_class": "reserved",
+        "selektron_is_public": false,
+        "sektron_class": "OrchidV2",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "2001:1::1",
+        "is_cidr": false,
+        "selektron_class": "reserved",
+        "selektron_is_public": false,
+        "sektron_class": "IetfProtocol",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "2001:4:112::1",
+        "is_cidr": false,
+        "selektron_class": "reserved",
+        "selektron_is_public": false,
+        "sektron_class": "IetfProtocol",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "2002::808:808",
+        "is_cidr": false,
+        "selektron_class": "reserved",
+        "selektron_is_public": false,
+        "sektron_class": "SixToFour",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "::ffff:8.8.8.8",
+        "is_cidr": false,
+        "selektron_class": "public",
+        "selektron_is_public": true,
+        "sektron_class": "Ipv4Mapped",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": false
+      },
+      {
+        "input": "::ffff:127.0.0.1",
+        "is_cidr": false,
+        "selektron_class": "loopback",
+        "selektron_is_public": false,
+        "sektron_class": "Ipv4Mapped",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "::ffff:0:7f00:1",
+        "is_cidr": false,
+        "selektron_class": "loopback",
+        "selektron_is_public": false,
+        "sektron_class": "Ipv4Translated",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "64:ff9b::808:808",
+        "is_cidr": false,
+        "selektron_class": "public",
+        "selektron_is_public": true,
+        "sektron_class": "Nat64WellKnown",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": false
+      },
+      {
+        "input": "64:ff9b::7f00:1",
+        "is_cidr": false,
+        "selektron_class": "loopback",
+        "selektron_is_public": false,
+        "sektron_class": "Nat64WellKnown",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "64:ff9b:1::1",
+        "is_cidr": false,
+        "selektron_class": "reserved",
+        "selektron_is_public": false,
+        "sektron_class": "Nat64LocalUse",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "100::1",
+        "is_cidr": false,
+        "selektron_class": "discard",
+        "selektron_is_public": false,
+        "sektron_class": "DiscardOnly",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "fec0::1",
+        "is_cidr": false,
+        "selektron_class": "public",
+        "selektron_is_public": true,
+        "sektron_class": "SiteLocalDeprecated",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": false
+      },
+      {
+        "input": "3fff::1",
+        "is_cidr": false,
+        "selektron_class": "documentation",
+        "selektron_is_public": false,
+        "sektron_class": "Documentation",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "2001:db8:85a3::8a2e:370:7334",
+        "is_cidr": false,
+        "selektron_class": "documentation",
+        "selektron_is_public": false,
+        "sektron_class": "Documentation",
+        "sektron_is_public": false,
+        "comparable": true,
+        "public_match": true
+      },
+      {
+        "input": "100.64.0.0/10",
+        "is_cidr": true,
+        "selektron_class": "cgnat",
+        "selektron_is_public": false,
+        "sektron_class": "NO_CIDR_API",
+        "sektron_is_public": false,
+        "comparable": false,
+        "public_match": false
+      },
+      {
+        "input": "169.254.169.254/32",
+        "is_cidr": true,
+        "selektron_class": "metadata",
+        "selektron_is_public": false,
+        "sektron_class": "NO_CIDR_API",
+        "sektron_is_public": false,
+        "comparable": false,
+        "public_match": false
+      },
+      {
+        "input": "172.0.0.0/8",
+        "is_cidr": true,
+        "selektron_class": "private",
+        "selektron_is_public": false,
+        "sektron_class": "NO_CIDR_API",
+        "sektron_is_public": false,
+        "comparable": false,
+        "public_match": false
+      },
+      {
+        "input": "10.0.0.0/8",
+        "is_cidr": true,
+        "selektron_class": "private",
+        "selektron_is_public": false,
+        "sektron_class": "NO_CIDR_API",
+        "sektron_is_public": false,
+        "comparable": false,
+        "public_match": false
+      },
+      {
+        "input": "8.8.8.0/24",
+        "is_cidr": true,
+        "selektron_class": "public",
+        "selektron_is_public": true,
+        "sektron_class": "NO_CIDR_API",
+        "sektron_is_public": false,
+        "comparable": false,
+        "public_match": false
+      },
+      {
+        "input": "0.0.0.0/8",
+        "is_cidr": true,
+        "selektron_class": "unspecified",
+        "selektron_is_public": false,
+        "sektron_class": "NO_CIDR_API",
+        "sektron_is_public": false,
+        "comparable": false,
+        "public_match": false
+      },
+      {
+        "input": "240.0.0.0/4",
+        "is_cidr": true,
+        "selektron_class": "reserved",
+        "selektron_is_public": false,
+        "sektron_class": "NO_CIDR_API",
+        "sektron_is_public": false,
+        "comparable": false,
+        "public_match": false
+      },
+      {
+        "input": "::ffff:0:0/96",
+        "is_cidr": true,
+        "selektron_class": "unspecified",
+        "selektron_is_public": false,
+        "sektron_class": "NO_CIDR_API",
+        "sektron_is_public": false,
+        "comparable": false,
+        "public_match": false
+      },
+      {
+        "input": "64:ff9b::/96",
+        "is_cidr": true,
+        "selektron_class": "unspecified",
+        "selektron_is_public": false,
+        "sektron_class": "NO_CIDR_API",
+        "sektron_is_public": false,
+        "comparable": false,
+        "public_match": false
+      }
+    ],
+    "comparable_match": "46/49",
+    "not_comparable": [
+      "100.64.0.0/10",
+      "169.254.169.254/32",
+      "172.0.0.0/8",
+      "10.0.0.0/8",
+      "8.8.8.0/24",
+      "0.0.0.0/8",
+      "240.0.0.0/4",
+      "::ffff:0:0/96",
+      "64:ff9b::/96"
+    ],
+    "not_comparable_reason": "sektron-ssrf has no CIDR API (classify takes IpAddr)"
+  },
+  "parity_gate": {
+    "denominator": "11 probe verdicts + 2 drift scenarios + 49 single-IP SSRF rows = 62",
+    "matches": 58,
+    "total": 62,
+    "pass": false
+  },
+  "latency": {
+    "lat-cold-selektron": {
+      "label": "selektron-cold-start",
+      "cmd": [
+        "<selektron-repo>/target/release/selektron",
+        "--version"
+      ],
+      "runs": 5,
+      "wall_s": {
+        "p50": 0.0016,
+        "p95": 0.0028,
+        "min": 0.0013,
+        "max": 0.0028,
+        "mean": 0.0018,
+        "all": [
+          0.0013,
+          0.0016,
+          0.0016,
+          0.0017,
+          0.0028
+        ]
+      },
+      "maxrss_kib": {
+        "p50": 13760,
+        "p95": 13760,
+        "min": 13760,
+        "max": 13760,
+        "all": [
+          13760,
+          13760,
+          13760,
+          13760,
+          13760
+        ]
+      },
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "rss_note": "ru_maxrss of the direct child only; grandchildren (mock server) excluded, symmetrically for both engines"
+    },
+    "lat-cold-sektron": {
+      "label": "sektron-cold-start",
+      "cmd": [
+        "python3",
+        "-c",
+        "import sektron_gate"
+      ],
+      "runs": 5,
+      "wall_s": {
+        "p50": 0.0772,
+        "p95": 0.0867,
+        "min": 0.0758,
+        "max": 0.0867,
+        "mean": 0.0798,
+        "all": [
+          0.0758,
+          0.0766,
+          0.0772,
+          0.0829,
+          0.0867
+        ]
+      },
+      "maxrss_kib": {
+        "p50": 18144,
+        "p95": 18348,
+        "min": 18144,
+        "max": 18348,
+        "all": [
+          18144,
+          18144,
+          18144,
+          18260,
+          18348
+        ]
+      },
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "rss_note": "ru_maxrss of the direct child only; grandchildren (mock server) excluded, symmetrically for both engines"
+    },
+    "lat-full-selektron": {
+      "label": "selektron-intake-audit-fixed",
+      "cmd": [
+        "<bench-workdir>/run-selektron-full.sh"
+      ],
+      "runs": 5,
+      "wall_s": {
+        "p50": 0.0152,
+        "p95": 0.0192,
+        "min": 0.0139,
+        "max": 0.0192,
+        "mean": 0.0158,
+        "all": [
+          0.0139,
+          0.0152,
+          0.0152,
+          0.0153,
+          0.0192
+        ]
+      },
+      "maxrss_kib": {
+        "p50": 13620,
+        "p95": 13620,
+        "min": 13620,
+        "max": 13620,
+        "all": [
+          13620,
+          13620,
+          13620,
+          13620,
+          13620
+        ]
+      },
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "rss_note": "ru_maxrss of the direct child only; grandchildren (mock server) excluded, symmetrically for both engines"
+    },
+    "lat-full-sektron": {
+      "label": "sektron-intake-audit-equivalent-fixed",
+      "cmd": [
+        "python3",
+        "<selektron-repo>/benches/sektron_driver.py",
+        "full",
+        "--probes",
+        "<selektron-repo>/benches/probes.json",
+        "--mock-server",
+        "<selektron-repo>/target/release/selektron-mock-server",
+        "--ssrf-harness",
+        "<bench-workdir>/harness-ssrf_compare/target/release/ssrf-compare",
+        "--drift-mode",
+        "fixed"
+      ],
+      "runs": 5,
+      "wall_s": {
+        "p50": 0.1211,
+        "p95": 0.1349,
+        "min": 0.1096,
+        "max": 0.1349,
+        "mean": 0.1212,
+        "all": [
+          0.1096,
+          0.1149,
+          0.1211,
+          0.1253,
+          0.1349
+        ]
+      },
+      "maxrss_kib": {
+        "p50": 19940,
+        "p95": 20124,
+        "min": 19900,
+        "max": 20124,
+        "all": [
+          19900,
+          19932,
+          19940,
+          19948,
+          20124
+        ]
+      },
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "rss_note": "ru_maxrss of the direct child only; grandchildren (mock server) excluded, symmetrically for both engines"
+    },
+    "rss-edge-selektron": {
+      "label": "selektron-oversize-intake",
+      "cmd": [
+        "<selektron-repo>/target/release/selektron",
+        "intake",
+        "--server-command",
+        "<selektron-repo>/target/release/selektron-mock-server",
+        "oversize",
+        "--out",
+        "<bench-workdir>/out/oversize"
+      ],
+      "runs": 1,
+      "wall_s": {
+        "p50": 0.0109,
+        "p95": 0.0109,
+        "min": 0.0109,
+        "max": 0.0109,
+        "mean": 0.0109,
+        "all": [
+          0.0109
+        ]
+      },
+      "maxrss_kib": {
+        "p50": 13700,
+        "p95": 13700,
+        "min": 13700,
+        "max": 13700,
+        "all": [
+          13700
+        ]
+      },
+      "exit_codes": [
+        3
+      ],
+      "rss_note": "ru_maxrss of the direct child only; grandchildren (mock server) excluded, symmetrically for both engines"
+    },
+    "rss-edge-sektron": {
+      "label": "sektron-4mib-payload",
+      "cmd": [
+        "python3",
+        "<selektron-repo>/benches/sektron_driver.py",
+        "edge",
+        "--ssrf-harness",
+        "<bench-workdir>/harness-ssrf_compare/target/release/ssrf-compare"
+      ],
+      "runs": 1,
+      "wall_s": {
+        "p50": 0.421,
+        "p95": 0.421,
+        "min": 0.421,
+        "max": 0.421,
+        "mean": 0.421,
+        "all": [
+          0.421
+        ]
+      },
+      "maxrss_kib": {
+        "p50": 33800,
+        "p95": 33800,
+        "min": 33800,
+        "max": 33800,
+        "all": [
+          33800
+        ]
+      },
+      "exit_codes": [
+        0
+      ],
+      "rss_note": "ru_maxrss of the direct child only; grandchildren (mock server) excluded, symmetrically for both engines"
+    },
+    "ci-selektron": {
+      "label": "selektron-binary-copy-verify",
+      "cmd": [
+        "<bench-workdir>/verify-binary.sh"
+      ],
+      "runs": 5,
+      "wall_s": {
+        "p50": 0.0256,
+        "p95": 0.0523,
+        "min": 0.0246,
+        "max": 0.0523,
+        "mean": 0.0307,
+        "all": [
+          0.0246,
+          0.0249,
+          0.0256,
+          0.0263,
+          0.0523
+        ]
+      },
+      "maxrss_kib": {
+        "p50": 13620,
+        "p95": 13620,
+        "min": 13620,
+        "max": 13620,
+        "all": [
+          13620,
+          13620,
+          13620,
+          13620,
+          13620
+        ]
+      },
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "rss_note": "ru_maxrss of the direct child only; grandchildren (mock server) excluded, symmetrically for both engines"
+    },
+    "ci-sektron": {
+      "label": "sektron-python-import",
+      "cmd": [
+        "python3",
+        "-c",
+        "import sektron_gate"
+      ],
+      "runs": 5,
+      "wall_s": {
+        "p50": 0.0845,
+        "p95": 0.1077,
+        "min": 0.079,
+        "max": 0.1077,
+        "mean": 0.0903,
+        "all": [
+          0.079,
+          0.0804,
+          0.0845,
+          0.0999,
+          0.1077
+        ]
+      },
+      "maxrss_kib": {
+        "p50": 18048,
+        "p95": 18324,
+        "min": 17904,
+        "max": 18324,
+        "all": [
+          17904,
+          17952,
+          18048,
+          18132,
+          18324
+        ]
+      },
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "rss_note": "ru_maxrss of the direct child only; grandchildren (mock server) excluded, symmetrically for both engines"
+    }
+  },
+  "not_comparable": [
+    "CIDR classification (sektron-ssrf has no CIDR API)",
+    "selektron intake/manifest flow (sektron has no intake or manifest)",
+    "Legacy HTTP+SSE audit (sektron-mcp does not test HTTP/SSE transports)",
+    "SARIF output comparison (sektron-gate emits no SARIF; sektron-ctk emits SARIF for a different purpose)",
+    "CI download leg for the selektron binary (no release published yet, M4)"
+  ],
+  "measurement_notes": [
+    "/usr/bin/time -v is not installed in this VM; RSS is ru_maxrss of the direct child via os.wait4 (benches/measure.py), grandchildren excluded symmetrically",
+    "sektron cold start is `python3 -c 'import sektron_gate'` with PYTHONPATH at the baseline copy (stdlib only, no install)",
+    "sektron full run is sektron_driver.py full mode: MCP tools/list + 2 calls + re-list + drift check + all probe evaluations + SSRF classifications",
+    "selektron full run is intake + audit against the fixed mock with --fail-on never",
+    "RSS edge leg: selektron = intake vs oversize mock (drains a >4 MiB line, exits 3); sektron = evaluate() on a 4 MiB+1 payload (PAYLOAD_TOO_LARGE)"
+  ]
+}

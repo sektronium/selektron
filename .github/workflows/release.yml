@@ -1,0 +1,132 @@
+# selektron release
+#
+# Builds the static musl binary, generates SHA256SUMS.txt, attests the
+# build with Artifact Attestations (OIDC), and publishes an immutable
+# release. Releases are built ONLY here, never from a local disk.
+#
+# Intent: releases are immutable. If a release for the tag already exists,
+# this workflow fails closed instead of overwriting assets — cut a new
+# patch version instead. (GitHub's "immutable releases" setting, when
+# enabled on the repository, enforces the same rule server-side.)
+#
+# No local paths in the binary: --remap-path-prefix cannot be committed
+# portably in .cargo/config.toml (it needs the absolute checkout path),
+# so the build step below sets it via RUSTFLAGS; the "verify no local
+# paths" step fails the build if a workspace path still appears in the
+# binary strings.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to release (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${INPUT_TAG}"
+          else
+            tag="${REF_NAME}"
+          fi
+          case "${tag}" in
+            v*) ;;
+            *) echo "::error::Tag '${tag}' does not match v*."; exit 1 ;;
+          esac
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Fail if the release already exists (immutable releases)
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "::error::Release ${TAG} already exists. Releases are immutable; cut a new version instead."
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-unknown-linux-musl
+
+      - name: Build static musl binary
+        # Two remaps: the workspace (else workspace file paths leak) and
+        # the cargo registry (else dependency panic-location paths under
+        # the runner's cargo registry leak — 186 strings without it).
+        run: |
+          set -euo pipefail
+          export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=selektron --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=cargo-registry"
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+
+      - name: Verify no local paths in the binary
+        run: |
+          set -euo pipefail
+          bin="target/x86_64-unknown-linux-musl/release/selektron"
+          if strings "${bin}" | grep -F "${GITHUB_WORKSPACE}"; then
+            echo "::error::Local workspace path found in binary strings."
+            exit 1
+          fi
+          if strings "${bin}" | grep -E "/home/|/Users/"; then
+            echo "::error::Local user path found in binary strings."
+            exit 1
+          fi
+
+      - name: Smoke-test the binary
+        run: |
+          set -euo pipefail
+          bin="target/x86_64-unknown-linux-musl/release/selektron"
+          "${bin}" ssrf 8.8.8.8
+          if "${bin}" ssrf 127.0.0.1; then
+            echo "::error::ssrf 127.0.0.1 must exit non-zero (non-public)."
+            exit 1
+          fi
+          "${bin}" hygiene
+
+      - name: Prepare release assets
+        run: |
+          set -euo pipefail
+          dir="target/x86_64-unknown-linux-musl/release"
+          cp "${dir}/selektron" "${dir}/selektron-x86_64-unknown-linux-musl"
+          (cd "${dir}" && sha256sum selektron-x86_64-unknown-linux-musl > SHA256SUMS.txt)
+          cat "${dir}/SHA256SUMS.txt"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: "target/x86_64-unknown-linux-musl/release/selektron-x86_64-unknown-linux-musl"
+
+      - name: Create release
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          target="$(git rev-list -n 1 "${TAG}")"
+          gh release create "${TAG}" --target "${target}" --title "selektron ${TAG}" --generate-notes \
+            "target/x86_64-unknown-linux-musl/release/selektron-x86_64-unknown-linux-musl" \
+            "target/x86_64-unknown-linux-musl/release/SHA256SUMS.txt"

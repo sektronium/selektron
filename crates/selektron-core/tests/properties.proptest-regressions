@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 143a59e1801fdc7045e9ef4762828ebb3a16bd1282cd3372675d2ccbf1c72d1f # shrinks to a = Policy { policy_version: 1, allow_tools: None, deny_tools: None, tool_rules: Some({"exec": ToolRule { path_prefixes: None, forbid_dotdot: None, string_patterns: None, numeric_bounds: Some({"url": NumericBound { min: 0.0, max: 0.0 }}), check_urls_for_ssrf: None }}), reserved_keys: None }, b = Policy { policy_version: 1, allow_tools: None, deny_tools: None, tool_rules: Some({"exec": ToolRule { path_prefixes: None, forbid_dotdot: None, string_patterns: None, numeric_bounds: Some({"url": NumericBound { min: 1.0, max: 1.0 }}), check_urls_for_ssrf: None }}), reserved_keys: None }

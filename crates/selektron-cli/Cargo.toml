@@ -1,0 +1,36 @@
+[package]
+name = "selektron-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "selektron command-line interface: intake, audit, ssrf, hygiene over stdio, Streamable HTTP and Legacy HTTP+SSE MCP transports"
+
+[dependencies]
+selektron-core = { path = "../selektron-core" }
+selektron-ssrf = { path = "../selektron-ssrf" }
+clap = { version = "4", features = ["derive"] }
+# Sync HTTP only (no tokio/async anywhere). `tls` is the rustls backend;
+# native-tls is deliberately not used.
+ureq = { version = "2", default-features = false, features = ["tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "selektron"
+path = "src/main.rs"
+
+# Mock stdio MCP server for the offline E2E harness and the audit demo.
+# It is a test/demo fixture binary, not part of the shipped CLI surface:
+# it only speaks MCP on stdio and exists so `cargo build --release`
+# produces target/release/selektron-mock-server, which
+# .github/workflows/audit-demo.yml requires.
+[[bin]]
+name = "selektron-mock-server"
+path = "src/bin/mock_stdio_server.rs"
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

@@ -1,0 +1,116 @@
+# selektron audit demo (showcase)
+#
+# Runs ./action.yml against a local mock MCP target, uploads SARIF to
+# Code Scanning with a dedicated category, and writes a readable findings
+# table to the job summary.
+#
+# DEMO FIXTURES (shipped by M2, CLI & transports):
+#   - target/release/selektron-mock-server — the mock stdio MCP server
+#     (vulnerable mode) built from crates/selektron-cli/src/bin/.
+#   - demo/policy.json — the demo policy (policy_version 1).
+# The guard step below fails closed with a precise message if either
+# fixture is missing.
+#
+# Findings are the point of the demo: the audit step is allowed to exit
+# 1 (findings at/above --fail-on) or 2 (drift — the expected result
+# against the vulnerable mock, which rug-pulls on the 2nd call) via
+# continue-on-error, and SARIF / artifact upload plus the summary still
+# run (if: always()).
+name: Audit demo
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "action.yml"
+      - ".github/workflows/audit-demo.yml"
+      - "crates/selektron-cli/**"
+      - "crates/selektron-core/**"
+      - "tests/**"
+      - "demo/**"
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.1"
+
+      - name: Build selektron
+        # Both binaries: the CLI under audit and the mock MCP server it audits.
+        run: cargo build --release --locked --bin selektron --bin selektron-mock-server
+
+      - name: Check demo fixtures exist (M2)
+        run: |
+          set -euo pipefail
+          missing=0
+          if [ ! -x "target/release/selektron-mock-server" ]; then
+            echo "::error::Demo mock MCP server not present yet: target/release/selektron-mock-server (M2 E2E harness, tests/). Build or ship it first."
+            missing=1
+          fi
+          if [ ! -f "demo/policy.json" ]; then
+            echo "::error::Demo policy not present yet: demo/policy.json (policy_version 1)."
+            missing=1
+          fi
+          if [ "${missing}" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Intake (pin the mock server's tools)
+        uses: ./action.yml
+        with:
+          binary-path: target/release/selektron
+          server-command: ./target/release/selektron-mock-server
+          policy: demo/policy.json
+          out-dir: demo-out
+          mode: intake
+
+      - name: Audit the mock server
+        id: audit
+        continue-on-error: true
+        uses: ./action.yml
+        with:
+          binary-path: target/release/selektron
+          server-command: ./target/release/selektron-mock-server
+          policy: demo/policy.json
+          manifest: demo-out/manifest.json
+          out-dir: demo-out
+          fail-on: high
+          sarif-category: selektron-demo
+
+      - name: Upload SARIF to Code Scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.39.5
+        with:
+          sarif_file: demo-out/results.sarif
+          category: selektron-demo
+
+      - name: Upload audit outputs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: selektron-demo-out
+          path: demo-out
+
+      - name: Findings table
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## selektron audit demo"
+            echo ""
+            echo "Audit step outcome: ${{ steps.audit.outcome }} (exit 1 means findings at/above --fail-on; exit 2 means drift detected — the expected result against the vulnerable mock, which rug-pulls on the 2nd call)."
+            echo ""
+            if [ -f "demo-out/report.md" ]; then
+              cat "demo-out/report.md"
+            else
+              echo "No report.md was produced (the audit run did not complete)."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"

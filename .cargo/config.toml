@@ -1,0 +1,39 @@
+# Build reproducibility: keep local paths out of shipped binaries.
+#
+# NOTE (M1, recorded deviation from CONTRACT.md): the contract asks for
+# `--remap-path-prefix` here plus `trim-paths` "if the toolchain supports
+# it". Neither can be committed as written on this toolchain
+# (cargo/rustc 1.100.1, stable):
+#
+# * `--remap-path-prefix` needs the absolute workspace path, which is
+#   machine-specific. Hardcoding `/home/...` in a tracked file would
+#   itself leak a local path (which `selektron hygiene` forbids).
+#   Verified: `--remap-path-scope=object` alone does nothing; only
+#   `--remap-path-prefix=<abs-path>=<neutral>` remaps. Release builds
+#   must therefore pass it from the build environment, e.g. in M4's
+#   release.yml: `RUSTFLAGS="--remap-path-prefix=$PWD=selektron"`.
+# * A second remap is REQUIRED for the cargo registry (found by the
+#   coordinator, 2026-12-07): the workspace remap alone leaves 186
+#   `/home/<user>/.cargo/registry/src/...` strings in the release
+#   binary — panic-location file paths from dependency crates
+#   (ureq, rustls, ring, serde_json, ...). Remap the registry too:
+#   `--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=cargo-registry`.
+#   With both remaps the release binary contains zero `/home/` strings
+#   (verified with `strings` + grep). The release workflow's own
+#   "verify no local paths" step greps for `/home/` and would fail
+#   the build without this second remap.
+# * `trim-paths` is a *profile* setting (`profile.<name>.trim-paths`),
+#   not a `[build]` key — `build.trim-paths` is rejected by cargo as an
+#   unused key — and it is still unstable on cargo 1.100.1 (stabilized
+#   in cargo 1.101, rust-lang/cargo#17488). Do NOT add
+#   `trim-paths = "object"` to `[profile.release]` in the workspace
+#   manifest until the pinned toolchain is >= 1.101; on 1.100.1 it
+#   fails the build ("feature `trim-paths` is required").
+#
+# What does hold on this toolchain, verified empirically (M1): the
+# workspace release profile sets `strip = true` and leaves `debug`
+# at its default (`false`), and a release binary built from a clean
+# checkout contains zero occurrences of the checkout path (checked with
+# `strings` + grep on the release binary; a debug build without the
+# remap leaks exactly one path string, a debug build with
+# `--remap-path-prefix=$PWD=selektron` leaks zero).

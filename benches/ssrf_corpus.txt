@@ -1,0 +1,66 @@
+# SSRF classification corpus for selektron-ssrf vs sektron-ssrf (same inputs, both sides).
+# Single-IP lines are compared on both engines. CIDR lines (marked # CIDR) are
+# compared on selektron only: sektron-ssrf has no CIDR API (classify() takes an
+# IpAddr), so CIDR rows are recorded as not-comparable for the baseline.
+# Expected disagreement candidates (to be confirmed by measurement, not assumed):
+# mapped/NAT64 embeddings with a public embedded IPv4, deprecated site-local,
+# and the 3fff::/20 documentation range.
+8.8.8.8
+1.1.1.1
+10.0.0.1
+172.16.0.1
+172.31.255.255
+172.15.0.1
+192.168.1.1
+127.0.0.1
+0.0.0.0
+0.1.2.3
+169.254.169.254
+169.254.1.1
+100.64.0.1
+100.127.255.255
+100.128.0.1
+192.0.0.9
+192.0.0.10
+192.0.2.1
+198.51.100.1
+203.0.113.1
+198.18.0.1
+192.88.99.1
+224.0.0.1
+240.0.0.1
+255.255.255.255
+::1
+::
+fe80::1
+ff02::1
+fc00::1
+fd00::1
+2001:db8::1
+2001:2::1
+2001::1
+2001:10::1
+2001:20::1
+2001:1::1
+2001:4:112::1
+2002::808:808
+::ffff:8.8.8.8
+::ffff:127.0.0.1
+::ffff:0:7f00:1
+64:ff9b::808:808
+64:ff9b::7f00:1
+64:ff9b:1::1
+100::1
+fec0::1
+3fff::1
+2001:db8:85a3::8a2e:370:7334
+# CIDR
+100.64.0.0/10
+169.254.169.254/32
+172.0.0.0/8
+10.0.0.0/8
+8.8.8.0/24
+0.0.0.0/8
+240.0.0.0/4
+::ffff:0:0/96
+64:ff9b::/96

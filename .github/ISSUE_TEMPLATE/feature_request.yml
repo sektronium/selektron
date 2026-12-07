@@ -1,0 +1,46 @@
+name: Feature request
+description: Propose a new transport, rule, or integration for selektron
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What problem are you trying to solve? What can you not do with selektron today?
+      placeholder: |
+        I need to audit an MCP server that ...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed transport / rule / integration
+      description: "What should selektron do? Be specific: new transport, new policy rule, new CLI flag, new output, or an integration."
+      placeholder: |
+        Add ...
+    validations:
+      required: true
+  - type: checkboxes
+    id: scope-check
+    attributes:
+      label: Scope check
+      description: selektron's scope is deterministic audit, tool pinning/drift detection, policy containment, and SSRF protection for MCP servers. Check every box that applies — honestly.
+      options:
+        - label: The proposal fits deterministic audit, pinning, or SSRF protection for MCP servers
+        - label: The proposal can be implemented fail-closed (ambiguous input is a DENY or an error, never a silent ALLOW)
+        - label: The proposal needs no async runtime, no new crate, and no proprietary taxonomy
+        - label: The proposal can be tested offline with a negative control
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: What workarounds or other tools did you consider, and why do they not solve it?
+    validations:
+      required: false
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context
+      description: Anything else — example policy snippets, server behaviour, links.
+    validations:
+      required: false

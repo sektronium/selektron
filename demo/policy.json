@@ -1,0 +1,27 @@
+{
+  "allow_tools": [
+    "read_file",
+    "fetch_url"
+  ],
+  "policy_version": 1,
+  "tool_rules": {
+    "fetch_url": {
+      "check_urls_for_ssrf": true
+    },
+    "read_file": {
+      "forbid_dotdot": true,
+      "numeric_bounds": {
+        "limit": {
+          "max": 100,
+          "min": 0
+        }
+      },
+      "path_prefixes": [
+        "/public/"
+      ],
+      "string_patterns": {
+        "name": "^[A-Za-z0-9._-]+$"
+      }
+    }
+  }
+}

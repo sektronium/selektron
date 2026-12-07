@@ -1,0 +1,15 @@
+[package]
+name = "ssrf-compare"
+version = "0.1.0"
+edition = "2021"
+
+# Detached bench harness: classifies each line of a corpus file with the
+# BASELINE sektron-ssrf crate (read from a copy, never the live clone).
+# Built by benches/vs_python.sh into a temp dir with
+# __SEKTRON_SSRF_PATH__ replaced by the absolute path of the baseline copy.
+# sektron-ssrf has zero dependencies, so this builds fully offline.
+
+[workspace]
+
+[dependencies]
+sektron-ssrf = { path = "__SEKTRON_SSRF_PATH__" }

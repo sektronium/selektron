@@ -1,0 +1,74 @@
+name: Bug report
+description: Report a bug in selektron (not a vulnerability — see SECURITY.md)
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. If this is a **security vulnerability**, do **not** fill in this form — report it privately via GitHub Security Advisories (see `SECURITY.md`).
+  - type: input
+    id: version
+    attributes:
+      label: selektron version
+      description: Release tag you tested (e.g. v0.1.0), or the commit SHA if you built from source.
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Transport
+      description: Which MCP transport were you using?
+      options:
+        - stdio
+        - Streamable HTTP
+        - Legacy HTTP+SSE
+        - ssrf subcommand (no transport)
+        - hygiene subcommand (no transport)
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and environment
+      description: Operating system, version, and how you installed selektron (release binary, cargo build, GitHub Action).
+      placeholder: Ubuntu 24.04, release binary v0.1.0
+    validations:
+      required: false
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Minimal steps to reproduce, including the exact command, policy file, and server input. Attach the policy/manifest files if they are needed to reproduce (redact any secrets first).
+      placeholder: |
+        1. selektron intake --server-command ./my-mcp-server --out ./pin
+        2. selektron audit --server-command ./my-mcp-server --policy policy.json --manifest ./pin/manifest.json --out ./audit-out --fail-on high
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: Expected vs actual behaviour
+      description: What did you expect (including the exit code), and what happened instead?
+      placeholder: |
+        Expected: exit 0, no findings.
+        Actual: exit 1 with selektron/tool-drift on ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and output
+      description: Paste relevant output (decisions.jsonl excerpts, findings.json, report.md, SARIF). Redact secrets, tokens, and personal data before pasting — never paste real credentials.
+      render: shell
+    validations:
+      required: false
+  - type: textarea
+    id: policy-manifest
+    attributes:
+      label: Policy / manifest
+      description: Paste or attach the policy.json and manifest.json involved (or a minimal version that still reproduces). Redact any secrets first.
+      render: json
+    validations:
+      required: false

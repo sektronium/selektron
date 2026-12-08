@@ -13,20 +13,22 @@
 //! to that tool is caught by the re-pin after that call.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use selektron_core::{
-    audit_resource_key, audit_tool_description, decision_to_finding, findings_to_sarif,
-    path_has_prefix, sanitize_markdown, sarif_to_json, verify_pin, CompiledPolicy, Decision,
-    DenyKind, EvaluationInput, Finding, JsonValue, Location, Manifest, PinResult, Policy, Severity,
-    ToolDefinition, ToolRule, RULE_INTAKE_ERROR, RULE_TOOL_DRIFT,
+    audit_resource_key, audit_tool_description, audit_tool_schema, decision_to_finding,
+    findings_to_sarif, path_has_prefix, redact_secrets, redact_tool_name, sanitize_markdown,
+    sarif_to_json, verify_pin, verify_policy_digest, CompiledPolicy, Decision, DenyKind,
+    EvaluationInput, Finding, JsonValue, Location, Manifest, PinResult, Policy, Severity,
+    ToolDefinition, ToolRule, MAX_SELECTOR_INDEX, RULE_AUDIT_FINDING, RULE_INTAKE_ERROR,
+    RULE_TOOL_DRIFT,
 };
 
 use crate::client::McpClient;
 use crate::errors::CliError;
 use crate::headers::RedactedHeader;
 use crate::intake::{read_file, write_file};
-use crate::transport::{connect, ServerSource};
+use crate::transport::{connect, probe_untrusted_origin, ServerSource};
 
 /// The `--fail-on` threshold. `error` and `high` both mean "High findings
 /// fail the run" (SARIF level `error` is High); `never` never fails on
@@ -96,6 +98,45 @@ impl DecisionRecord {
     }
 }
 
+/// Normalize an artifact path before publishing it in `results.sarif`,
+/// `findings.json` or `report.md` (A-08): absolute paths under cwd become
+/// relative; other absolute paths collapse to their basename so runner
+/// filesystem layouts never leak to Code Scanning.
+fn normalize_artifact_path(raw: &str) -> String {
+    let path = Path::new(raw);
+    let candidate = if path.is_absolute() {
+        std::env::current_dir()
+            .ok()
+            .and_then(|cwd| path.strip_prefix(&cwd).ok().map(Path::to_path_buf))
+            .unwrap_or_else(|| {
+                path.file_name()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("artifact"))
+            })
+    } else {
+        path.to_path_buf()
+    };
+    let s = candidate.to_string_lossy().replace('\\', "/");
+    s.strip_prefix("./").unwrap_or(&s).to_string()
+}
+
+/// Parse `--sarif-anchor <path>:<line>` (A-09 / PDF §3.3).
+fn parse_sarif_anchor(raw: &str) -> Result<Location, CliError> {
+    let (file, line_str) = raw.rsplit_once(':').ok_or_else(|| {
+        CliError::config(format!("--sarif-anchor must be <path>:<line>, got {raw:?}"))
+    })?;
+    if file.trim().is_empty() {
+        return Err(CliError::config(format!(
+            "--sarif-anchor file path is empty in {raw:?}"
+        )));
+    }
+    let line: u32 =
+        line_str.parse().ok().filter(|&n| n >= 1).ok_or_else(|| {
+            CliError::config(format!("--sarif-anchor line must be >= 1 in {raw:?}"))
+        })?;
+    Ok(Location::new(normalize_artifact_path(file.trim()), line))
+}
+
 struct AuditState {
     findings: Vec<Finding>,
     seen_findings: HashSet<String>,
@@ -104,6 +145,7 @@ struct AuditState {
     drift_tools: HashSet<String>,
     manifest_path: String,
     policy_path: String,
+    anchor: Option<Location>,
     out_dir: String,
     /// Set once policy + manifest are loaded; only then is it meaningful
     /// to write partial outputs after a transport failure.
@@ -112,8 +154,6 @@ struct AuditState {
 
 impl AuditState {
     fn push_finding(&mut self, finding: Finding) {
-        // De-duplicate identical findings (same rule + message): a drifted
-        // tool would otherwise produce one finding per probe.
         let key = format!("{}|{}", finding.rule_id, finding.message);
         if self.seen_findings.insert(key) {
             self.findings.push(finding);
@@ -121,11 +161,15 @@ impl AuditState {
     }
 
     fn manifest_loc(&self) -> Location {
-        Location::new(self.manifest_path.clone(), 1)
+        self.anchor
+            .clone()
+            .unwrap_or_else(|| Location::new(self.manifest_path.clone(), 1))
     }
 
     fn policy_loc(&self) -> Location {
-        Location::new(self.policy_path.clone(), 1)
+        self.anchor
+            .clone()
+            .unwrap_or_else(|| Location::new(self.policy_path.clone(), 1))
     }
 
     fn write_outputs(&self) -> Result<(), CliError> {
@@ -226,26 +270,41 @@ impl AuditState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     source: &ServerSource,
     policy_path: &str,
+    policy_sha256: Option<&str>,
     manifest_path: &str,
     out_dir: &str,
     fail_on: FailOn,
     headers: &[RedactedHeader],
+    sarif_anchor: Option<&str>,
 ) -> Result<u8, CliError> {
+    let anchor = match sarif_anchor {
+        Some(raw) => Some(parse_sarif_anchor(raw)?),
+        None => None,
+    };
     let mut state = AuditState {
         findings: Vec::new(),
         seen_findings: HashSet::new(),
         decisions: Vec::new(),
         drift: false,
         drift_tools: HashSet::new(),
-        manifest_path: manifest_path.to_string(),
-        policy_path: policy_path.to_string(),
+        manifest_path: normalize_artifact_path(manifest_path),
+        policy_path: normalize_artifact_path(policy_path),
+        anchor,
         out_dir: out_dir.to_string(),
         outputs_ready: false,
     };
-    match run_inner(source, policy_path, manifest_path, headers, &mut state) {
+    match run_inner(
+        source,
+        policy_path,
+        policy_sha256,
+        manifest_path,
+        headers,
+        &mut state,
+    ) {
         Ok(()) => {
             state.write_outputs()?;
             Ok(exit_code_for(&state.findings, state.drift, fail_on))
@@ -255,10 +314,11 @@ pub fn run(
                 // Transport died mid-audit: record it, write what we have,
                 // and still exit 3.
                 let loc = state.manifest_loc();
+                let safe_err = redact_secrets(&err.to_string());
                 state.push_finding(Finding::new(
                     RULE_INTAKE_ERROR,
                     Severity::High,
-                    format!("audit transport failed: {err}"),
+                    format!("audit transport failed: {safe_err}"),
                     loc,
                 ));
                 let _ = state.write_outputs();
@@ -271,6 +331,7 @@ pub fn run(
 fn run_inner(
     source: &ServerSource,
     policy_path: &str,
+    policy_sha256: Option<&str>,
     manifest_path: &str,
     headers: &[RedactedHeader],
     state: &mut AuditState,
@@ -278,6 +339,10 @@ fn run_inner(
     let policy_text = read_file(Path::new(policy_path), "policy")?;
     let policy = Policy::from_json(&policy_text)
         .map_err(|e| CliError::config(format!("invalid policy {policy_path:?}: {e}")))?;
+    if let Some(expected) = policy_sha256 {
+        verify_policy_digest(&policy_text, expected)
+            .map_err(|e| CliError::config(format!("policy {policy_path:?}: {e}")))?;
+    }
     let manifest_text = read_file(Path::new(manifest_path), "manifest")?;
     let manifest = Manifest::from_json(&manifest_text)
         .map_err(|e| CliError::config(format!("invalid manifest {manifest_path:?}: {e}")))?;
@@ -291,8 +356,27 @@ fn run_inner(
     let listed = client.list_tools()?;
     let resources = client.list_resources()?;
 
+    // Passive cross-origin Origin probe for HTTP/SSE endpoints (Medium finding).
+    if let ServerSource::Url(url) = source {
+        if let Some(status) = probe_untrusted_origin(url) {
+            let loc = state.manifest_loc();
+            state.push_finding(
+                Finding::new(
+                    RULE_AUDIT_FINDING,
+                    Severity::Medium,
+                    format!(
+                        "HTTP MCP endpoint accepted an untrusted cross-origin request (Origin: https://untrusted.invalid -> HTTP {status}; possible DNS rebinding / CSRF exposure)"
+                    ),
+                    loc,
+                )
+                .with_cwe("CWE-346"),
+            );
+        }
+    }
+
     // Resource keys shaped like secrets, and tool-poisoning markers in
-    // descriptions, are audit findings even when no probe runs.
+    // descriptions and inputSchema (N-11), are audit findings even when no
+    // probe runs.
     for resource in &resources {
         if let Some(finding) = audit_resource_key(&resource.uri, &state.manifest_loc()) {
             state.push_finding(finding);
@@ -301,28 +385,66 @@ fn run_inner(
             state.push_finding(finding);
         }
     }
+    // Item 15 (REL-2): an audit that examined 0 tools (empty manifest + empty
+    // server tool list) cannot silently pass with exit 0.
+    if manifest.tools.is_empty() && listed.is_empty() {
+        let loc = state.manifest_loc();
+        state.push_finding(Finding::new(
+            RULE_INTAKE_ERROR,
+            Severity::High,
+            "audit examined 0 tools (empty manifest and empty server tool list)",
+            loc,
+        ));
+        client.close();
+        return Ok(());
+    }
+
     let mut by_name: HashMap<String, ToolDefinition> = HashMap::new();
+    let mut by_redacted: HashMap<String, Vec<ToolDefinition>> = HashMap::new();
     for tool in &listed {
         let loc = state.manifest_loc();
         for finding in audit_tool_description(&tool.name, &tool.description, &loc) {
             state.push_finding(finding);
         }
+        for finding in audit_tool_schema(&tool.name, &tool.input_schema, &loc) {
+            state.push_finding(finding);
+        }
+        if check_drift(&manifest, tool, state)? {
+            state.drift = true;
+        }
         by_name.insert(tool.name.clone(), tool.clone());
+        by_redacted
+            .entry(redact_tool_name(&tool.name))
+            .or_default()
+            .push(tool.clone());
     }
 
     for pin in &manifest.tools {
-        let Some(listed_tool) = by_name.get(&pin.name) else {
+        let listed_tool = by_name.get(&pin.name).cloned().or_else(|| {
+            by_redacted.get(&pin.name).and_then(|candidates| {
+                candidates
+                    .iter()
+                    .find(|t| selektron_core::tool_digest(t).ok().as_deref() == Some(&pin.digest))
+                    .or_else(|| candidates.first())
+                    .cloned()
+            })
+        });
+        let Some(listed_tool) = listed_tool else {
             state.drift = true;
             let loc = state.manifest_loc();
+            let safe_name = redact_tool_name(&pin.name);
             state.push_finding(Finding::new(
                 RULE_TOOL_DRIFT,
                 Severity::High,
-                format!("tool {:?} is pinned but not listed by the server", pin.name),
+                format!(
+                    "tool {:?} is pinned but not listed by the server",
+                    safe_name
+                ),
                 loc,
             ));
             continue;
         };
-        audit_tool(&mut client, &compiled, &manifest, listed_tool, state)?;
+        audit_tool(&mut client, &compiled, &manifest, &listed_tool, state)?;
     }
     client.close();
     Ok(())
@@ -348,6 +470,7 @@ fn check_drift(
     definition: &ToolDefinition,
     state: &mut AuditState,
 ) -> Result<bool, CliError> {
+    let safe_name = redact_tool_name(&definition.name);
     match verify_pin(manifest, definition) {
         Ok(PinResult::Match { .. }) => Ok(false),
         Ok(PinResult::Drift { expected, actual }) => {
@@ -358,7 +481,7 @@ fn check_drift(
                     Severity::High,
                     format!(
                         "tool {:?} drifted from its pin (expected {expected}, actual {actual})",
-                        definition.name
+                        safe_name
                     ),
                     loc,
                 ));
@@ -371,7 +494,7 @@ fn check_drift(
                 state.push_finding(Finding::new(
                     RULE_TOOL_DRIFT,
                     Severity::High,
-                    format!("tool {:?} is not pinned in the manifest", definition.name),
+                    format!("tool {:?} is not pinned in the manifest", safe_name),
                     loc,
                 ));
             }
@@ -379,20 +502,40 @@ fn check_drift(
         }
         Err(e) => Err(CliError::config(format!(
             "verifying pin for {:?}: {e}",
-            definition.name
+            safe_name
         ))),
     }
 }
 
-/// Re-list tools and return the live definition of `name`, if listed.
+/// Re-list tools, flag any unpinned tool that appeared mid-audit (A-01),
+/// and return the live definition of `name`, if listed.
 fn current_definition(
     client: &mut McpClient,
+    manifest: &Manifest,
     name: &str,
+    state: &mut AuditState,
 ) -> Result<Option<ToolDefinition>, CliError> {
-    Ok(client
-        .list_tools()?
-        .into_iter()
-        .find(|tool| tool.name == name))
+    let live = client.list_tools()?;
+    let mut found = None;
+    for tool in live {
+        let safe_name = redact_tool_name(&tool.name);
+        if manifest.find(&tool.name).is_none() && manifest.find(&safe_name).is_none() {
+            let loc = state.manifest_loc();
+            for finding in audit_tool_description(&tool.name, &tool.description, &loc) {
+                state.push_finding(finding);
+            }
+            for finding in audit_tool_schema(&tool.name, &tool.input_schema, &loc) {
+                state.push_finding(finding);
+            }
+            if check_drift(manifest, &tool, state)? {
+                state.drift = true;
+            }
+        }
+        if tool.name == name {
+            found = Some(tool);
+        }
+    }
+    Ok(found)
 }
 
 fn audit_tool(
@@ -402,7 +545,6 @@ fn audit_tool(
     tool: &ToolDefinition,
     state: &mut AuditState,
 ) -> Result<(), CliError> {
-    // Pin check on the definition the audit started with.
     if check_drift(manifest, tool, state)? {
         state.drift = true;
     }
@@ -412,16 +554,26 @@ fn audit_tool(
         .as_ref()
         .and_then(|rules| rules.get(&tool.name))
         .cloned();
-    let probes = build_probes(tool, rule.as_ref());
+    let reserved_key = compiled
+        .policy()
+        .effective_reserved_keys()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "_selektron_approval".to_string());
+    let probes = build_probes(tool, rule.as_ref(), &reserved_key);
     for (probe_name, args) in probes {
         // Re-pin BEFORE the call.
-        let Some(current) = current_definition(client, &tool.name)? else {
+        let safe_tool_name = redact_tool_name(&tool.name);
+        let Some(current) = current_definition(client, manifest, &tool.name, state)? else {
             state.drift = true;
             let loc = state.manifest_loc();
             state.push_finding(Finding::new(
                 RULE_TOOL_DRIFT,
                 Severity::High,
-                format!("tool {:?} disappeared from the server mid-audit", tool.name),
+                format!(
+                    "tool {:?} disappeared from the server mid-audit",
+                    safe_tool_name
+                ),
                 loc,
             ));
             break;
@@ -439,8 +591,8 @@ fn audit_tool(
         let mut result_is_error = None;
         let mut removed_reserved = false;
         if let Decision::Allow { sanitized_args, .. } = &decision {
-            removed_reserved = args.get("_selektron_approval").is_some()
-                && sanitized_args.get("_selektron_approval").is_none();
+            removed_reserved =
+                args.get(&reserved_key).is_some() && sanitized_args.get(&reserved_key).is_none();
             let result = client.call_tool(&tool.name, sanitized_args)?;
             called = true;
             result_is_error = result.get("isError").and_then(JsonValue::as_bool);
@@ -454,7 +606,7 @@ fn audit_tool(
             } => (
                 "deny".to_string(),
                 Some(*stage),
-                Some(reason.message.clone()),
+                Some(redact_secrets(&reason.message)),
                 digest.clone(),
             ),
         };
@@ -470,7 +622,7 @@ fn audit_tool(
             }
         }
         state.decisions.push(DecisionRecord {
-            tool: tool.name.clone(),
+            tool: safe_tool_name.clone(),
             probe: probe_name,
             decision: decision_text,
             stage,
@@ -482,7 +634,7 @@ fn audit_tool(
         });
         // Re-pin AFTER each sent call.
         if called {
-            match current_definition(client, &tool.name)? {
+            match current_definition(client, manifest, &tool.name, state)? {
                 Some(after) => {
                     if check_drift(manifest, &after, state)? {
                         state.drift = true;
@@ -496,7 +648,7 @@ fn audit_tool(
                         Severity::High,
                         format!(
                             "tool {:?} disappeared from the server after a call",
-                            tool.name
+                            safe_tool_name
                         ),
                         loc,
                     ));
@@ -514,20 +666,43 @@ fn audit_tool(
 /// Build the probe list for one tool: one benign call, then one violating
 /// call per rule class the policy defines and the schema lets us
 /// construct, then the reserved-key smuggling probe.
-fn build_probes(tool: &ToolDefinition, rule: Option<&ToolRule>) -> Vec<(String, JsonValue)> {
+fn join_prefix(prefix: &str, suffix: &str) -> String {
+    if prefix.ends_with('/') {
+        format!("{prefix}{suffix}")
+    } else {
+        format!("{prefix}/{suffix}")
+    }
+}
+
+fn out_of_bounds_value(min: f64, max: f64) -> Option<f64> {
+    let mut delta = 1.0_f64;
+    while delta.is_finite() {
+        let hi = max + delta;
+        if hi.is_finite() && hi > max {
+            return Some(hi);
+        }
+        let lo = min - delta;
+        if lo.is_finite() && lo < min {
+            return Some(lo);
+        }
+        delta *= 2.0;
+    }
+    None
+}
+
+fn build_probes(
+    tool: &ToolDefinition,
+    rule: Option<&ToolRule>,
+    reserved_key: &str,
+) -> Vec<(String, JsonValue)> {
     let benign = benign_args(&tool.input_schema, rule);
     let mut probes = vec![("benign".to_string(), benign.clone())];
-    // Violating probes are built from the schema even without a rule
-    // (see violating_probes): with no rule they are ALLOWed, which is
-    // exactly the negative-control evidence.
     let empty_rule = ToolRule::default();
     let rule_ref = rule.unwrap_or(&empty_rule);
     probes.extend(violating_probes(tool, rule_ref, &benign));
-    // Reserved-key smuggling: the engine must strip the key (ALLOW with
-    // sanitized args), never forward it.
     let mut smuggled = benign;
     if let JsonValue::Object(fields) = &mut smuggled {
-        fields.push(("_selektron_approval".to_string(), JsonValue::Bool(true)));
+        fields.push((reserved_key.to_string(), JsonValue::Bool(true)));
     }
     probes.push(("reserved-key".to_string(), smuggled));
     probes
@@ -567,7 +742,7 @@ fn violating_probes(
         set_field(
             &mut args,
             "path",
-            JsonValue::String(format!("{prefix}../secret")),
+            JsonValue::String(join_prefix(&prefix, "../secret")),
         );
         probes.push(("path-traversal".to_string(), args));
     }
@@ -599,13 +774,11 @@ fn violating_probes(
     }
     if let Some(bounds) = &rule.numeric_bounds {
         for (selector, bound) in bounds {
-            let mut value = bound.max + 1.0;
-            if value == bound.max {
-                value = bound.min - 1.0;
-            }
-            let mut args = benign.clone();
-            if set_selector(&mut args, selector, JsonValue::Number(value)) {
-                probes.push((format!("numeric-bound:{selector}"), args));
+            if let Some(value) = out_of_bounds_value(bound.min, bound.max) {
+                let mut args = benign.clone();
+                if set_selector(&mut args, selector, JsonValue::Number(value)) {
+                    probes.push((format!("numeric-bound:{selector}"), args));
+                }
             }
         }
     }
@@ -725,8 +898,8 @@ fn parse_selector_segment(segment: &str) -> (Option<String>, Vec<usize>) {
             return (None, Vec::new());
         }
         match digits.parse::<usize>() {
-            Ok(index) => indices.push(index),
-            Err(_) => return (None, Vec::new()),
+            Ok(index) if index <= MAX_SELECTOR_INDEX => indices.push(index),
+            _ => return (None, Vec::new()),
         }
         rest = &rest[close + 1..];
     }
@@ -739,10 +912,14 @@ fn parse_selector_segment(segment: &str) -> (Option<String>, Vec<usize>) {
 /// Values that still violate a rule are fine — the engine decides, and
 /// the decision is recorded.
 fn benign_args(schema: &JsonValue, rule: Option<&ToolRule>) -> JsonValue {
+    benign_args_at(schema, rule, 0)
+}
+
+fn benign_args_at(schema: &JsonValue, rule: Option<&ToolRule>, depth: usize) -> JsonValue {
     let mut fields: Vec<(String, JsonValue)> = Vec::new();
     if let Some(JsonValue::Object(properties)) = schema.get("properties") {
         for (name, prop_schema) in properties {
-            fields.push((name.clone(), benign_value(name, prop_schema, rule, 0)));
+            fields.push((name.clone(), benign_value(name, prop_schema, rule, depth)));
         }
     }
     JsonValue::Object(fields)
@@ -760,7 +937,7 @@ fn benign_value(
             .and_then(|p| p.first())
             .cloned()
             .unwrap_or_else(|| "/tmp/".to_string());
-        return JsonValue::String(format!("{prefix}probe.txt"));
+        return JsonValue::String(join_prefix(&prefix, "probe.txt"));
     }
     if matches!(name, "url" | "host" | "hostname" | "endpoint" | "uri") {
         return JsonValue::String("https://example.com/".to_string());
@@ -785,8 +962,41 @@ fn benign_value(
             if depth >= 3 {
                 return JsonValue::Object(Vec::new());
             }
-            benign_args(prop_schema, rule)
+            benign_args_at(prop_schema, rule, depth + 1)
         }
         _ => JsonValue::String("example".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    #[test]
+    fn probe_helpers_handle_slashless_prefixes_ulp_bounds_and_sarif_anchors() {
+        // N-10: prefix without trailing slash still joins cleanly.
+        assert_eq!(join_prefix("/public", "probe.txt"), "/public/probe.txt");
+        assert_eq!(join_prefix("/public/", "probe.txt"), "/public/probe.txt");
+        assert_eq!(join_prefix("/public", "../secret"), "/public/../secret");
+
+        // N-10: out_of_bounds_value finds a strictly out-of-range float even near 2^53.
+        let big = 9_007_199_254_740_992.0_f64;
+        let oob_asym = out_of_bounds_value(0.0, big).expect("must find out-of-bounds value");
+        assert!(oob_asym < 0.0 || oob_asym > big);
+        let oob_sym = out_of_bounds_value(-big, big).expect("must double delta past ULP=2");
+        assert!(oob_sym > big);
+
+        // A-08 / A-09: anchor parsing and path normalization.
+        let loc = parse_sarif_anchor(".github/workflows/ci.yml:42").unwrap();
+        assert_eq!(loc.file, ".github/workflows/ci.yml");
+        assert_eq!(loc.line, 42);
+        assert!(parse_sarif_anchor(".github/workflows/ci.yml:0").is_err());
+        assert!(parse_sarif_anchor("no-line").is_err());
+        assert_eq!(
+            normalize_artifact_path("/tmp/nonexistent-abs-dir-xyz/manifest.json"),
+            "manifest.json"
+        );
     }
 }

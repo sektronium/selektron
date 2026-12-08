@@ -12,12 +12,9 @@ the `main` branch, and verify them before the first push.
 - **Required status checks green:** the `ci.yml` jobs — `fmt`, `clippy`,
   `test`, `proptest`, `hygiene`, and `dependency-review` (on PRs). A PR
   must not merge with any of them failing.
-  - Caveat: `ci.yml` uses `paths-ignore` to skip runs on docs-only
-    changes. A docs-only PR therefore produces no check runs, which a
-    required-check rule reports as "expected" and can block merge. If
-    that happens, either drop the `paths-ignore` filter from `ci.yml` or
-    exempt docs-only PRs in the ruleset — do not weaken the ruleset to
-    "checks may fail".
+  - `ci.yml` intentionally omits `paths-ignore` (A-26 / C-02 resolution),
+    so docs-only PRs still report required status checks instead of stalling
+    in "Expected" state — never weaken or exempt the ruleset.
 - **No force pushes.** Block force pushes on `main`.
 - **No deletions.** Block branch deletion for `main`.
 - **No bypass.** Rules apply to administrators as well (no bypass list),

@@ -1,0 +1,15 @@
+[package]
+name = "selektron-perf-gates"
+version = "0.1.0"
+edition = "2021"
+
+# Detached performance regression harness (Item 21 Tests #20-#29 & Item 22 G1-G12).
+# NOT a member of the 3-crate selektron workspace; built by benches/run_perf_gates.sh.
+
+[workspace]
+
+[dependencies]
+selektron-core = { path = "__SELEKTRON_CORE_PATH__" }
+
+[profile.release]
+lto = true

@@ -10,9 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 v0.1.0 is the initial release and is in preparation. There are no earlier
 versions and no prior history to record.
 
-## [0.1.0] — initial release
+## [0.1.0] — pending initial release
 
-The first release of selektron: a single static Rust binary for
+Planned first release of selektron (not yet tagged/published): a single static Rust binary for
 deterministic MCP audit, policy containment, and SSRF protection. No
 async runtime, no Python in the GitHub Action, no proprietary taxonomy.
 
@@ -73,11 +73,54 @@ async runtime, no Python in the GitHub Action, no proprietary taxonomy.
 - Nothing to record: this is the initial release, so there is no prior
   behaviour to change.
 
-### Fixed
+### Fixed (pre-release hardening prior to tagging v0.1.0)
 
-- Nothing to record: this is the initial release, so there is no prior
-  behaviour to fix. Fixes to v0.1.0 will be listed here once the release
-  exists, or under a patch version.
+- SSRF engine & CLI: support 1–4 part `inet_aton` IPv4 forms (`127.1`,
+  `0x7f.1`, `017700000001`), single-round host percent-decoding and
+  Unicode fullwidth/UTS46 folding, IPv6 `%zone` rejection, backslash
+  rejection in URL authority, `fec0::/10` (RFC 3879) and `5f00::/16`
+  (RFC 9602) classification, and lenient parsing in `selektron ssrf`.
+- Policy stage 4: enforce path traversal checks unconditionally whenever
+  `path_prefixes` is present (with iterative percent-decoding and `..;`),
+  add opt-in `canonicalize_paths: true` for local symlink confinement, and
+  deny non-scalar object/array-of-object values in `url`/`path` fields
+  with `InvalidType`.
+- Audit, intake & secrets: detect unpinned live tools added before or
+  during `audit` (`exit 2`), redact secret-shaped tokens from tool
+  descriptions/schemas written to `manifest.json` while keeping full
+  raw-definition SHA-256 digests, mask secret values in `audit-finding`
+  outputs, add `"prior"`/`"earlier"`/`"above"`/`"forget"`/`"override"`
+  instruction markers and `inputSchema` scanning, normalize absolute paths
+  in SARIF/findings/report, support `--header-env HEADER=ENV_VAR` in both
+  `intake` and `audit`, `--policy-sha256`, and `--sarif-anchor`.
+- Transport & CI hygiene: fix URL parser differentials (`?@`, `#@`, `\`,
+  `@`), add 30 s per-request read timeout to `stdio` (`REL-1`), require
+  object `inputSchema` in `tools/list` (`REL-3`), fail vacuous 0-tool
+  audits (`REL-2`), UTF-8 safe `stderr` truncation, non-data SSE flood cap,
+  streaming SSE over keep-alive connections, `HashSet` cycle detection for
+  cursors, secret redaction in `selektron hygiene`, `binary-path` guard
+  outside `audit-demo.yml`, removal of `paths-ignore` in `ci.yml`, and
+  `proptest` default 1024 cases (`C.1`).
+- v5 hardening & consistency: preserve unique deterministic identities for
+  secret-bearing tool names and schema keys via `redact_tool_name` (`F-V4-1`),
+  close stage-4 cross-class (`F-V4-2`) and trailing-whitespace key (`F-V4-3`)
+  bypasses with zero-alloc key matching, cover `.`/`:`/`/`/space separators on
+  `AKIA`/`ASIA` (`F-V4-4`), add singular `"instruction"` + ZWSP/fullwidth
+  normalization in `F-W1-3`, implement owner-approved Option B fail-closed URL
+  syntax validation (`FAILOPEN-INVALID`, Item 23e, `_` permitted), optimize
+  `redact_secrets` for the `<= 2 ms` 100 KiB gate + add `G2` to
+  `benches/run_perf_gates.sh`, and add full 63-case JSON + 45-case transport
+  fault-injection regression suites.
+- v4 deep-campaign security hardening: block scheme-without-`"://"` SSRF
+  variants (`WAVE-SSRF-1`/`SEC-SSRF-2a`), Unicode `Cf`/invisible host chars
+  (`WAVE-SSRF-2`/`SEC-SSRF-2b`) and consecutive trailing dots (`SEC-SSRF-2c`);
+  redact PEM blocks/body lines, Slack/GitLab/Square/AKIA/hex64/lowercase
+  tokens, tool names and schema keys across all 5 audit/manifest artifacts
+  (`WAVE-RED-1/2`, `SEC-RED-1a..1c`, `SEC-RED-2a..2c`); case-insensitive
+  and expanded stage-4 URL/path field matching (`WAVE-S4-1`/`SEC-S4-1a`);
+  article-normalized tool-poisoning markers (`F-W1-3`); removed-tool drift
+  in `Manifest::check_drift` (`SEC-AUD-1`); and `benches/run_perf_gates.sh`
+  (G1–G12) + `cargo`/`rustc` process tracking in `benches/measure.py`.
 
 ### Security
 

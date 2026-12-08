@@ -27,7 +27,7 @@ error, never a silent ALLOW.
 
 ### Install from a release
 
-Release `v0.1.0` is published by CI (`release.yml`) with the static musl
+Release `v0.1.0` will be published by CI (`release.yml`) with the static musl
 binary and `SHA256SUMS.txt`. Until that release exists, build from source
 (see below) — do not trust a binary from anywhere else.
 
@@ -97,11 +97,14 @@ selektron audit --server-url http://127.0.0.1:8080/mcp \
   --policy policy.json --manifest ./pin/manifest.json \
   --out ./audit-out --fail-on high
 
-# Sensitive headers come only from environment variables, never from
-# the command line or files:
-MCP_API_TOKEN='...' selektron audit --server-url http://127.0.0.1:8080/mcp \
+# Sensitive headers come only from environment variables (`NAME` or
+# `HEADER=ENV_VAR` for POSIX-safe hyphenated headers), supported by both
+# `intake` and `audit`:
+MCP_AUTH='Bearer ...' selektron intake --server-url http://127.0.0.1:8080/mcp \
+  --out ./pin --header-env Authorization=MCP_AUTH
+MCP_AUTH='Bearer ...' selektron audit --server-url http://127.0.0.1:8080/mcp \
   --policy policy.json --manifest ./pin/manifest.json \
-  --out ./audit-out --fail-on high --header-env MCP_API_TOKEN
+  --out ./audit-out --fail-on high --header-env Authorization=MCP_AUTH
 ```
 
 `audit` writes `decisions.jsonl`, `findings.json`, `report.md`, and
@@ -111,8 +114,8 @@ MCP_API_TOKEN='...' selektron audit --server-url http://127.0.0.1:8080/mcp \
 
 | Subcommand | What it does |
 | ---------- | ------------ |
-| `selektron intake --server-command <cmd...> \| --server-url <url> [--policy <file>] --out <dir> [--fail-on-change]` | Inventories paginated tools/resources (duplicate/truncation detection), writes/compares the pin manifest (`manifest.json` in `--out`). Exit 2 on drift with `--fail-on-change`; 0 when the manifest is written/unchanged; 3 transport; 4 config/schema. |
-| `selektron audit --server-command <cmd...> \| --server-url <url> --policy <file> --manifest <file> --out <dir> [--fail-on <error\|high\|medium\|low\|never>] [--header-env <NAME>...]` | Runs probes mediated by the policy engine with re-pinning before/after each call. Exit per the table below. |
+| `selektron intake --server-command <cmd...> \| --server-url <url> [--policy <file> [--policy-sha256 <hex>]] --out <dir> [--fail-on-change] [--header-env <SPEC>...]` | Inventories paginated tools/resources (duplicate/truncation detection), writes/compares the pin manifest (`manifest.json` in `--out`). Exit 2 on drift with `--fail-on-change`; 0 when written/unchanged; 3 transport; 4 config/schema. |
+| `selektron audit --server-command <cmd...> \| --server-url <url> --policy <file> [--policy-sha256 <hex>] --manifest <file> --out <dir> [--fail-on <error\|high\|medium\|low\|never>] [--header-env <SPEC>...] [--sarif-anchor <path:line>]` | Runs probes mediated by the policy engine with re-pinning before/after each call (and passive Origin check on HTTP/SSE). Exit per the table below. |
 | `selektron ssrf <ip-or-cidr>` | Classifies an address/CIDR for scripts. Exit 0 = public, 1 = non-public (blocked), 4 = invalid input. Performs no network request. |
 | `selektron hygiene [--root <dir>]` | Version coherence, no local paths/PII/secrets in tracked files, 40-char SHA pinning in workflows, full Apache-2.0 LICENSE text present. Exit 0 clean, 1 findings, 4 error. |
 
@@ -133,7 +136,7 @@ MCP_API_TOKEN='...' selektron audit --server-url http://127.0.0.1:8080/mcp \
   with:
     server-command: "./my-mcp-server"
     policy: policy.json
-    manifest: manifest.json
+    manifest: selektron-out/manifest.json
     out-dir: selektron-out
     fail-on: high
     sarif-category: selektron
@@ -153,11 +156,12 @@ Action inputs:
 
 | Input | Default | Meaning |
 | ----- | ------- | ------- |
-| `server-command` | `""` | Command (split on whitespace) starting the MCP server on stdio. Set exactly one of `server-command` / `server-url`. |
-| `server-url` | `""` | URL of an already-running MCP server (Streamable HTTP or Legacy HTTP+SSE). |
-| `server-headers-env` | `""` | Comma-separated names of environment variables holding sensitive headers (repeated `--header-env`). Values are never logged. |
+| `server-command` | `""` | Command (split on whitespace) starting the MCP server on stdio, or spawning a local loopback HTTP server when combined with `server-url`. |
+| `server-url` | `""` | URL of an MCP server (Streamable HTTP or Legacy HTTP+SSE). When combined with `server-command`, must target loopback (`127.0.0.1` or `[::1]`). |
+| `server-headers-env` | `""` | Comma-separated env specs (`NAME` or `HEADER=ENV_VAR`) holding sensitive headers, passed to both `intake` and `audit`. Values are never logged. |
 | `policy` | `policy.json` | Policy file (audit mode). |
-| `manifest` | `manifest.json` | Pinned tool manifest from `selektron intake` (audit mode). |
+| `policy-sha256` | `""` | Optional expected RFC 8785 SHA-256 hex digest of `policy`. |
+| `manifest` | `selektron-out/manifest.json` | Pinned tool manifest from `selektron intake` (audit mode). Matches default `out-dir`. |
 | `out-dir` | `selektron-out` | Where `decisions.jsonl`, `findings.json`, `report.md`, `results.sarif` are written. |
 | `fail-on` | `high` | `error`, `high`, `medium`, `low`, or `never`. |
 | `fail-on-change` | `false` | Intake mode only: fail on manifest drift (`intake --fail-on-change`). |

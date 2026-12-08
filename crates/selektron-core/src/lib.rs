@@ -30,8 +30,9 @@ pub mod policy;
 pub mod sarif;
 
 pub use audit::{
-    audit_resource_key, audit_resource_keys, audit_tool_description, cwe_for_deny_kind,
-    decision_to_finding, sanitize_markdown, Finding, Location, Severity, ALL_RULE_IDS,
+    audit_resource_key, audit_resource_keys, audit_tool_description, audit_tool_schema,
+    cwe_for_deny_kind, decision_to_finding, mask_secret_key, redact_secrets, redact_tool_name,
+    sanitize_markdown, Finding, Location, Severity, ALL_RULE_IDS, MEDIUM_INSTRUCTION_MARKERS,
     RULE_ARG_POLICY_VIOLATION, RULE_AUDIT_FINDING, RULE_INTAKE_ERROR, RULE_SSRF_BLOCKED_IP,
     RULE_TOOL_DRIFT,
 };
@@ -45,9 +46,9 @@ pub use manifest::{
     MANIFEST_VERSION,
 };
 pub use policy::{
-    extract_host, path_has_prefix, path_traversal_reason, sanitize_args, select, CompiledPolicy,
-    Decision, DenyKind, DenyReason, EvaluationInput, NumericBound, Policy, ToolRule,
-    POLICY_VERSION,
+    extract_host, normalize_ssrf_host, path_has_prefix, path_traversal_reason, policy_digest,
+    sanitize_args, select, verify_policy_digest, CompiledPolicy, Decision, DenyKind, DenyReason,
+    EvaluationInput, NumericBound, Policy, ToolRule, MAX_SELECTOR_INDEX, POLICY_VERSION,
 };
 pub use sarif::{
     findings_to_sarif, sarif_to_json, sarif_to_json_compact, SarifDocument, TOOL_VERSION,

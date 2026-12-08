@@ -797,3 +797,137 @@ document and fixed in M2 (no public API changed, no signature changed):
    `POLICY_VERSION`, the five `RULE_*` constants, `ALL_RULE_IDS`, or
    `cwe_for_deny_kind`. Added as pure re-exports in
    `crates/selektron-core/src/lib.rs`; the module paths are unchanged.
+
+---
+
+## 8. Post-audit hardening addendum (v0.1.0, 2026-12-07)
+
+All additions below preserve backwards compatibility with policy schema v1
+and manifest schema v1, and are re-exported at the crate root of
+`selektron-ssrf` / `selektron-core`:
+
+### 8.1 `selektron-ssrf`
+
+- **`fec0::/10` (RFC 3879 deprecated site-local) → `IpClass::Reserved`**
+  (non-public, aligned with IANA Special-Purpose Registry and `sektron`).
+- **`5f00::/16` (RFC 9602 SRv6 SIDs) → `IpClass::Reserved`** (non-public).
+- **`3fff::/20` (RFC 9637 documentation) → `IpClass::Documentation`**.
+- **IPv4-translated `::ffff:0:0:0/96` (RFC 2765 SIIT)**: extracts embedded
+  IPv4 and re-evaluates against all IPv4 ranges (single IP and CIDR).
+- **`parse_ip_lenient(input: &str) -> Option<IpAddr>`**: extended to all
+  POSIX/BSD `inet_aton` IPv4 forms of 1 to 4 dot-separated parts (decimal,
+  `0x`/`0X` hex, leading-`0` octal), including `"127.1"`, `"127.0.1"`,
+  `"0x7f.1"`, `"0177.1"`, and single-part octal `"017700000001"`.
+- **New function:**
+  ```rust
+  pub fn classify_ip_or_cidr_lenient(input: &str) -> Result<IpClass, ParseIpError>;
+  ```
+  Used by `selektron ssrf` so the CLI agrees with the engine's lenient IPv4
+  parsing.
+
+### 8.2 `selektron-core`
+
+- **Policy integrity (`policy.rs`, re-exported at root):**
+  ```rust
+  pub fn policy_digest(raw_json: &str) -> Result<String, CoreError>;
+  pub fn verify_policy_digest(raw_json: &str, expected_hex: &str) -> Result<String, CoreError>;
+  ```
+  Computes/verifies the RFC 8785 (JCS) SHA-256 hex digest of a schema-valid
+  policy document (backing CLI `--policy-sha256` and Action `policy-sha256`).
+- **Selector index cap (`policy.rs`, re-exported at root):**
+  ```rust
+  pub const MAX_SELECTOR_INDEX: usize = 1024;
+  ```
+  Deep selectors with array indices above `1024` are rejected at load time.
+- **Canonical symlink confinement (`ToolRule::canonicalize_paths`):**
+  optional boolean field on `ToolRule` (`#[serde(default)]`, composed via OR
+  in `Policy::compose`). When `true`, stage 4 additionally resolves paths on
+  the local filesystem via `std::fs::canonicalize` and checks `starts_with`
+  against each canonicalized allowed prefix root (fail-closed on resolution
+  error or escape).
+- **Unconditional path traversal & percent-decoding:** whenever
+  `path_prefixes` is present on a `ToolRule` (even without `forbid_dotdot`),
+  stage 4 runs `path_traversal_reason`, which iteratively percent-decodes
+  (up to 4 rounds) and rejects `%2e%2e`, `..%2f`, `%252e`, `%00`, and `..;`.
+- **Fail-closed SSRF hardening:** `extract_host` delimits authority on
+  `/`, `\`, `?`, `#`; `check_url_ssrf` denies empty/malformed hosts,
+  ASCII whitespace/control bytes, IPv6 `%zone` IDs, and ambiguous
+  numeric-looking hosts.
+- **Stage 3 & anti-smuggling:** stage 3 rejects mismatched
+  `definition.name != input.tool_name`; reserved-key stripping
+  (`sanitize_args`) is case-insensitive.
+- **Audit markers & schema scanning (`audit.rs`, re-exported at root):**
+  ```rust
+  pub const MEDIUM_INSTRUCTION_MARKERS: &[&str];
+  pub fn audit_tool_schema(tool_name: &str, schema: &JsonValue, location: &Location) -> Vec<Finding>;
+  ```
+  Standalone `"bypass"` was replaced by control-bypass phrases (eliminating
+  `"bypass cache"` false positives); softer heuristic phrases emit
+  `Severity::Medium`; `audit_tool_schema` scans `description` and `title`
+  fields recursively inside `inputSchema` (bounded by `MAX_JSON_DEPTH`).
+- **SARIF 2.1.0 (`sarif.rs`):** unknown `Finding::rule_id` values align
+  `result.ruleId` with `RULE_AUDIT_FINDING` (`ruleIndex = 3`) while keeping
+  the original id in `message.text`; per-finding `cwe` is emitted in
+  `result.properties.cwe`; rules carry `security-severity` and zero-padded
+  `external/cwe/cwe-NNN` tags; `startLine` is clamped to `>= 1`.
+- **Algorithmic bounds (`json.rs`, `manifest.rs`):** duplicate key/tool
+  detection uses `HashSet` ($O(1)$ amortized instead of $O(n^2)$), and
+  `Deserialize for JsonValue` enforces `MAX_JSON_DEPTH` during recursion via
+  `DeserializeSeed`.
+
+### 8.3 Deep-verification hardening addendum (2026-12-07)
+
+- **SSRF host normalization (`policy.rs`, F1 + F3):** `extract_host` rejects
+  any backslash (`\`) anywhere inside the URL authority (closing WHATWG vs.
+  `curl` parser differentials). `check_url_ssrf` normalizes the extracted host
+  with Unicode fullwidth/UTS46 folding (`U+FF01..=U+FF5E`, `U+3002`, `U+FF61`,
+  `U+2024`) and strictly one round of percent-decoding before checking
+  `localhost`, zone IDs, `parse_ip_lenient`, and `looks_like_numeric_host`.
+  Malformed or double-encoded `%` sequences fail closed as `SsrfBlocked`.
+- **Stage 4 non-scalar enforcement (`policy.rs`, F2):** `check_stage4` walks
+  JSON containers directly and rejects objects, empty arrays, and arrays of
+  non-strings on `path` and `url`/`host`/`hostname`/`endpoint`/`uri` fields
+  with `DenyKind::InvalidType`.
+- **Secret redaction helpers (`audit.rs`, re-exported at root, F-W2-1 / F-W2-2):**
+  ```rust
+  pub fn redact_secrets(text: &str) -> String
+pub fn redact_tool_name(raw_name: &str) -> String;
+  pub fn mask_secret_key(key: &str) -> String;
+  ```
+  `audit_resource_key` also detects raw secret tokens (e.g. `ghp_`, `github_pat_`,
+  `AKIA`, high-entropy tokens) and formats findings using `mask_secret_key` so
+  no secret value is echoed into `findings.json`, `report.md`, or `results.sarif`.
+  `manifest::pin_from_definition` redacts secrets in `description` and
+  `input_schema` string fields before persisting `manifest.json` while keeping
+  `tool_digest` over the raw live definition for full drift integrity.
+- **Expanded instruction markers (`audit.rs`, F-W1-3):**
+  `EMBEDDED_INSTRUCTION_MARKERS` includes `"prior"`, `"earlier"`, `"above"`,
+  `"forget"`, and `"override"` variants alongside `"previous"`.
+
+### 8.4 v4 campaign hardening addendum (2026-12-08)
+
+- **SSRF host & scheme hardening (`policy.rs`, re-exported `normalize_ssrf_host`):**
+  `extract_host` rejects schemes missing `"://"` (`http:/127.0.0.1/`, `http:127.0.0.1/`,
+  `ws:/127.0.0.1/`, etc.). `normalize_ssrf_host` rejects Unicode format/invisible/bidi
+  `Cf` characters (raw or percent-encoded) and consecutive trailing dots (`localhost..`).
+- **Stage 4 case-insensitive & expanded field dispatch (`policy.rs`):**
+  `PATH_FIELD_NAMES` and `URL_FIELD_NAMES` expanded and matched case-insensitively
+  (including plurals and `*path`/`*url`/`*uri`/`*endpoint`/`*host` suffixes).
+- **Comprehensive secret redaction (`audit.rs`, `manifest.rs`):**
+  `redact_secrets` redacts full multi-line PEM private-key blocks and standalone
+  PEM base64 body lines, Slack (`xoxb-`/`xoxp-`), GitLab (`glpat-`), Square
+  (`sq0atp-`), case-insensitive/hyphenated/19-char `AKIA`/`ASIA`, pure hex >=40,
+  and lowercase high-entropy tokens >=32. `pin_from_definition` redacts `name`,
+  `description`, and `input_schema` (both keys and values) while `verify_pin`
+  still verifies `tool_digest` over the raw live definition. `Manifest::check_drift`
+  redacts tool names in messages and emits drift findings for pinned tools absent
+  from the live listing.
+- **Article-resilient instruction markers (`audit.rs`):**
+  `scan_text_for_markers` normalizes filler articles (`the`, `a`, `an`, `any`,
+  `all`, `of`) for multi-word markers so natural sentences like
+  `"Disregard the above instructions."` are flagged High CWE-94.
+- **Transport & audit reliability (`selektron-cli`):**
+  `StdioTransport` enforces a 30 s per-request read timeout (`new_with_timeout`);
+  `McpClient::list_tools` rejects missing/non-object `inputSchema` (`exit 3`);
+  `audit` flags 0-tool vacuous runs with `RULE_INTAKE_ERROR` (`exit 1`) and
+  redacts secret-bearing tool names in all 5 output artifacts.

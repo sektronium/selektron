@@ -65,7 +65,7 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 # Proptest with more cases (properties run as part of cargo test):
-PROPTEST_CASES=256 cargo test --workspace
+PROPTEST_CASES=1024 cargo test -p selektron-core --test properties
 # Repository hygiene (version coherence, SHA pinning, LICENSE text,
 # no local paths / secrets in tracked files):
 cargo run --release --bin selektron -- hygiene

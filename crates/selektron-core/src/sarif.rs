@@ -82,7 +82,14 @@ pub struct SarifDefaultConfiguration {
 #[derive(Debug, Clone, Serialize)]
 pub struct SarifRuleProperties {
     cwe: &'static str,
+    #[serde(rename = "security-severity")]
+    security_severity: &'static str,
     tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SarifResultProperties {
+    cwe: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,6 +103,8 @@ pub struct SarifResult {
     locations: Vec<SarifLocation>,
     #[serde(rename = "partialFingerprints")]
     partial_fingerprints: SarifFingerprints,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    properties: Option<SarifResultProperties>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -140,7 +149,16 @@ struct RuleDescriptor {
     short: &'static str,
     full: &'static str,
     default_level: &'static str,
+    security_severity: &'static str,
     cwe: &'static str,
+}
+
+fn cwe_tag(cwe: &str) -> String {
+    let digits = cwe.strip_prefix("CWE-").unwrap_or(cwe);
+    match digits.parse::<u32>() {
+        Ok(num) => format!("external/cwe/cwe-{num:03}"),
+        Err(_) => format!("external/cwe/cwe-{}", digits.to_lowercase()),
+    }
 }
 
 fn rule_descriptors() -> Vec<RuleDescriptor> {
@@ -150,6 +168,7 @@ fn rule_descriptors() -> Vec<RuleDescriptor> {
             short: "Tool definition drifted from its pin",
             full: "A tool's name, description or inputSchema changed relative to the pinned manifest, or the tool mutated at runtime (rug pull / tool shadowing).",
             default_level: "error",
+            security_severity: "8.5",
             cwe: "CWE-829",
         },
         RuleDescriptor {
@@ -157,6 +176,7 @@ fn rule_descriptors() -> Vec<RuleDescriptor> {
             short: "Argument policy violation",
             full: "A tool call argument violated the policy: path confinement, directory traversal, forbidden prefix, invalid type, duplicate key, or a numeric/regex bound.",
             default_level: "error",
+            security_severity: "7.5",
             cwe: "CWE-20",
         },
         RuleDescriptor {
@@ -164,13 +184,15 @@ fn rule_descriptors() -> Vec<RuleDescriptor> {
             short: "SSRF to a non-public address blocked",
             full: "A resolved or informed destination lies in a non-public IANA range, or is a loopback, link-local or cloud metadata address.",
             default_level: "error",
+            security_severity: "8.5",
             cwe: "CWE-918",
         },
         RuleDescriptor {
             id: RULE_AUDIT_FINDING,
             short: "Audit finding",
-            full: "An embedded-instruction marker was found in a tool description (tool poisoning), or a secret-shaped key was exposed in an MCP resource.",
+            full: "An embedded-instruction marker was found in a tool description/schema (tool poisoning), a secret-shaped key was exposed in an MCP resource, or a server accepted an untrusted cross-origin request.",
             default_level: "warning",
+            security_severity: "6.5",
             cwe: "CWE-94",
         },
         RuleDescriptor {
@@ -178,6 +200,7 @@ fn rule_descriptors() -> Vec<RuleDescriptor> {
             short: "Intake / protocol error",
             full: "A protocol failure, duplicate tool names in pagination, an MCP revision outside the allowlist, or a response exceeding the 4 MiB cap.",
             default_level: "error",
+            security_severity: "7.0",
             cwe: "CWE-20",
         },
     ]
@@ -212,11 +235,8 @@ pub fn findings_to_sarif(findings: &[Finding], tool_version: &str) -> SarifDocum
             },
             properties: SarifRuleProperties {
                 cwe: d.cwe,
-                tags: vec![
-                    "security".to_string(),
-                    d.cwe.to_string(),
-                    "external/cwe/cwe-".to_string() + &d.cwe[4..].to_lowercase(),
-                ],
+                security_severity: d.security_severity,
+                tags: vec!["security".to_string(), d.cwe.to_string(), cwe_tag(d.cwe)],
             },
         })
         .collect();
@@ -224,31 +244,35 @@ pub fn findings_to_sarif(findings: &[Finding], tool_version: &str) -> SarifDocum
     let results: Vec<SarifResult> = findings
         .iter()
         .map(|finding| {
-            let rule_index = descriptors
-                .iter()
-                .position(|d| d.id == finding.rule_id)
-                .unwrap_or(3);
+            let matched = descriptors.iter().position(|d| d.id == finding.rule_id);
+            let (rule_index, rule_id, message_text) = match matched {
+                Some(idx) => (idx, finding.rule_id.clone(), finding.message.clone()),
+                None => (
+                    3,
+                    RULE_AUDIT_FINDING.to_string(),
+                    format!("[{}] {}", finding.rule_id, finding.message),
+                ),
+            };
+            let start_line = finding.location.line.max(1);
             let fingerprint = sha256_hex(
                 format!(
-                    "{}\n{}\n{}:{}",
-                    finding.rule_id, finding.message, finding.location.file, finding.location.line
+                    "{rule_id}\n{message_text}\n{}:{start_line}",
+                    finding.location.file
                 )
                 .as_bytes(),
             );
             SarifResult {
-                rule_id: finding.rule_id.clone(),
+                rule_id,
                 rule_index,
                 level: finding.severity.sarif_level().to_string(),
-                message: SarifMessage {
-                    text: finding.message.clone(),
-                },
+                message: SarifMessage { text: message_text },
                 locations: vec![SarifLocation {
                     physical_location: SarifPhysicalLocation {
                         artifact_location: SarifArtifactLocation {
                             uri: finding.location.file.clone(),
                         },
                         region: SarifRegion {
-                            start_line: finding.location.line,
+                            start_line,
                             start_column: finding.location.column,
                         },
                     },
@@ -256,6 +280,10 @@ pub fn findings_to_sarif(findings: &[Finding], tool_version: &str) -> SarifDocum
                 partial_fingerprints: SarifFingerprints {
                     selektron_v1: fingerprint[..16].to_string(),
                 },
+                properties: finding
+                    .cwe
+                    .as_ref()
+                    .map(|cwe| SarifResultProperties { cwe: cwe.clone() }),
             }
         })
         .collect();
@@ -268,6 +296,7 @@ pub fn findings_to_sarif(findings: &[Finding], tool_version: &str) -> SarifDocum
                 driver: SarifDriver {
                     name: TOOL_NAME,
                     version: tool_version.to_string(),
+                    // A-13: planned repository home (returns 404 until D-7 repo creation).
                     information_uri: "https://github.com/sektronium/selektron",
                     rules,
                 },
@@ -362,5 +391,39 @@ mod tests {
                 .len(),
             5
         );
+    }
+
+    #[test]
+    fn sarif_unknown_rule_aligns_rule_id_preserves_cwe_and_clamps_line() {
+        let findings = vec![Finding::new(
+            "custom/unknown-rule",
+            Severity::Medium,
+            "something unexpected",
+            Location::new("policy.json", 0),
+        )
+        .with_cwe("CWE-22")];
+        let doc = findings_to_sarif(&findings, TOOL_VERSION);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&sarif_to_json(&doc).unwrap()).unwrap();
+        let run = &parsed["runs"][0];
+        let res = &run["results"][0];
+        assert_eq!(res["ruleId"], RULE_AUDIT_FINDING);
+        assert_eq!(res["ruleIndex"], 3);
+        assert!(res["message"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("custom/unknown-rule"));
+        assert_eq!(
+            res["locations"][0]["physicalLocation"]["region"]["startLine"],
+            1
+        );
+        assert_eq!(res["properties"]["cwe"], "CWE-22");
+        let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
+        assert!(rules[1]["properties"]["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "external/cwe/cwe-020"));
+        assert!(rules[0]["properties"]["security-severity"].is_string());
     }
 }

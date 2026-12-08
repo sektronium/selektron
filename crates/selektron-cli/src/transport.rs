@@ -22,9 +22,10 @@
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::ToSocketAddrs;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use selektron_core::{parse_strict, JsonValue, MAX_DISCARDED_HEARTBEATS, MAX_PAYLOAD_BYTES};
 use selektron_ssrf::classify;
@@ -174,15 +175,18 @@ impl<R: Read> SseParser<R> {
     }
 
     /// The next dispatched event, or `Ok(None)` at EOF with nothing
-    /// pending. Comments are skipped inside this call.
+    /// pending. Total non-data lines per event (comments, `id:`, `event:`,
+    /// unknown fields) are capped at [`MAX_DISCARDED_HEARTBEATS`] so neither
+    /// a comment flood nor interleaved `id:`/`: comment` lines can hang the
+    /// client without dispatching an event.
     pub fn next_event(&mut self) -> Result<Option<SseEvent>, TransportError> {
+        let mut non_data_lines = 0usize;
         loop {
             if self.eof {
                 return Ok(None);
             }
             let line = read_line_capped(&mut self.reader, MAX_PAYLOAD_BYTES)?;
             let Some(line) = line else {
-                // EOF: flush one pending event, then report EOF.
                 self.eof = true;
                 if self.pending {
                     self.pending = false;
@@ -193,14 +197,18 @@ impl<R: Read> SseParser<R> {
             let line = line.strip_suffix('\n').unwrap_or(&line);
             let line = line.strip_suffix('\r').unwrap_or(line);
             if line.is_empty() {
-                // Blank line dispatches the pending event (possibly an
-                // empty heartbeat).
                 let event = self.take_pending();
                 self.pending = false;
                 return Ok(Some(event));
             }
             if line.starts_with(':') {
-                continue; // comment
+                non_data_lines += 1;
+                if non_data_lines > MAX_DISCARDED_HEARTBEATS {
+                    return Err(protocol(format!(
+                        "more than {MAX_DISCARDED_HEARTBEATS} non-data SSE lines without dispatching an event"
+                    )));
+                }
+                continue;
             }
             self.pending = true;
             let (field, value) = match line.split_once(':') {
@@ -208,7 +216,6 @@ impl<R: Read> SseParser<R> {
                 None => (line, ""),
             };
             match field {
-                "event" => self.pending_event = value.to_string(),
                 "data" => {
                     self.pending_data_bytes += value.len() + 1;
                     if self.pending_data_bytes > MAX_PAYLOAD_BYTES {
@@ -218,8 +225,32 @@ impl<R: Read> SseParser<R> {
                     }
                     self.pending_data.push(value.to_string());
                 }
-                "id" => self.pending_id = Some(value.to_string()),
-                _ => {}
+                "event" => {
+                    non_data_lines += 1;
+                    if non_data_lines > MAX_DISCARDED_HEARTBEATS {
+                        return Err(protocol(format!(
+                            "more than {MAX_DISCARDED_HEARTBEATS} non-data SSE lines without dispatching an event"
+                        )));
+                    }
+                    self.pending_event = value.to_string();
+                }
+                "id" => {
+                    non_data_lines += 1;
+                    if non_data_lines > MAX_DISCARDED_HEARTBEATS {
+                        return Err(protocol(format!(
+                            "more than {MAX_DISCARDED_HEARTBEATS} non-data SSE lines without dispatching an event"
+                        )));
+                    }
+                    self.pending_id = Some(value.to_string());
+                }
+                _ => {
+                    non_data_lines += 1;
+                    if non_data_lines > MAX_DISCARDED_HEARTBEATS {
+                        return Err(protocol(format!(
+                            "more than {MAX_DISCARDED_HEARTBEATS} non-data SSE lines without dispatching an event"
+                        )));
+                    }
+                }
             }
         }
     }
@@ -302,10 +333,20 @@ pub struct ParsedUrl {
 }
 
 impl ParsedUrl {
-    /// `scheme://host[:port]` — the origin, for same-origin comparison.
+    /// Host formatted for URL assembly (IPv6 wrapped in `[...]`, N-08).
+    #[must_use]
+    pub fn formatted_host(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        }
+    }
+
+    /// `scheme://host:port` — the origin, for same-origin comparison.
     #[must_use]
     pub fn origin(&self) -> String {
-        format!("{}://{}:{}", self.scheme, self.host, self.port)
+        format!("{}://{}:{}", self.scheme, self.formatted_host(), self.port)
     }
 }
 
@@ -318,8 +359,14 @@ fn default_port(scheme: &str) -> Option<u16> {
 }
 
 /// Parse an HTTP(S) URL without extra dependencies. Only `http` and
-/// `https` are accepted; anything else is a transport error.
+/// `https` are accepted; control/whitespace bytes, backslashes in authority,
+/// and userinfo (`@`) are rejected fail-closed (N-01).
 pub fn parse_url(url: &str) -> Result<ParsedUrl, TransportError> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(protocol(format!(
+            "URL {url:?} contains forbidden whitespace or control characters"
+        )));
+    }
     let (scheme, rest) = url.split_once("://").ok_or_else(|| {
         protocol(format!(
             "URL {url:?} has no scheme (only http:// and https:// are allowed)"
@@ -331,11 +378,26 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl, TransportError> {
             "unsupported URL scheme {scheme:?} (only http:// and https://)"
         ))
     })?;
-    let (authority, path) = match rest.split_once('/') {
-        Some((a, p)) => (a, format!("/{p}")),
-        None => (rest, "/".to_string()),
+    let auth_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    if rest.as_bytes().get(auth_end) == Some(&b'\\') {
+        return Err(protocol(format!(
+            "URL {url:?} contains a backslash in authority"
+        )));
+    }
+    let authority = &rest[..auth_end];
+    let tail = &rest[auth_end..];
+    let path = if tail.starts_with('/') {
+        tail.to_string()
+    } else if tail.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{tail}")
     };
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    if authority.contains('@') {
+        return Err(protocol(format!(
+            "URL {url:?} must not contain userinfo (@)"
+        )));
+    }
     if authority.is_empty() {
         return Err(protocol(format!("URL {url:?} has no host")));
     }
@@ -343,16 +405,21 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl, TransportError> {
         let (host, after) = bracketed
             .split_once(']')
             .ok_or_else(|| protocol(format!("URL {url:?} has a malformed IPv6 host")))?;
-        let port = match after.strip_prefix(':') {
-            Some(p) => parse_port(p, url)?,
-            None => port_default,
+        let port = if after.is_empty() {
+            port_default
+        } else if let Some(p) = after.strip_prefix(':') {
+            parse_port(p, url)?
+        } else {
+            return Err(protocol(format!(
+                "URL {url:?} has unexpected characters after IPv6 host"
+            )));
         };
         (host.to_string(), port)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
         if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() {
             (h.to_string(), parse_port(p, url)?)
         } else {
-            (authority.to_string(), port_default)
+            return Err(protocol(format!("URL {url:?} has an invalid port {p:?}")));
         }
     } else {
         (authority.to_string(), port_default)
@@ -413,18 +480,35 @@ fn resolve_endpoint(base: &ParsedUrl, endpoint: &str) -> Result<String, Transpor
     if endpoint.is_empty() {
         return Err(protocol("empty endpoint event in SSE stream"));
     }
-    let absolute = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+    if endpoint.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(protocol(format!(
+            "endpoint {endpoint:?} contains forbidden whitespace or control characters"
+        )));
+    }
+    if endpoint.starts_with("//") || endpoint.starts_with("\\") {
+        return Err(protocol(format!(
+            "endpoint {endpoint:?} uses a protocol-relative authority"
+        )));
+    }
+    let lower = endpoint.to_ascii_lowercase();
+    let host_fmt = base.formatted_host();
+    let absolute = if lower.starts_with("http://") || lower.starts_with("https://") {
         endpoint.to_string()
+    } else if endpoint.contains("://") {
+        return Err(protocol(format!(
+            "endpoint {endpoint:?} uses a disallowed scheme"
+        )));
     } else if let Some(path) = endpoint.strip_prefix('/') {
-        format!("{}://{}:{}/{}", base.scheme, base.host, base.port, path)
+        format!("{}://{}:{}/{}", base.scheme, host_fmt, base.port, path)
     } else {
-        let dir = match base.path.rfind('/') {
-            Some(i) => &base.path[..i + 1],
+        let base_path_only = base.path.split(['?', '#']).next().unwrap_or("/");
+        let dir = match base_path_only.rfind('/') {
+            Some(i) => &base_path_only[..i + 1],
             None => "/",
         };
         format!(
             "{}://{}:{}{}{}",
-            base.scheme, base.host, base.port, dir, endpoint
+            base.scheme, host_fmt, base.port, dir, endpoint
         )
     };
     let parsed = parse_url(&absolute)?;
@@ -448,12 +532,34 @@ fn resolve_endpoint(base: &ParsedUrl, endpoint: &str) -> Result<String, Transpor
 pub struct StdioTransport {
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdout_rx: Receiver<Result<Option<String>, TransportError>>,
+    read_timeout: Duration,
     stderr_text: Arc<Mutex<String>>,
+}
+
+/// Truncate `text` to at most `max_bytes` without ever splitting a
+/// multi-byte UTF-8 character (N-04, zero-panic).
+fn truncate_utf8_cap(text: &mut String, max_bytes: usize) {
+    if text.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
 }
 
 impl StdioTransport {
     pub fn new(command: &[String]) -> Result<Self, TransportError> {
+        Self::new_with_timeout(command, READ_TIMEOUT)
+    }
+
+    /// Spawn a stdio child process with an explicit per-request read timeout
+    /// (REL-1: prevents a silent or hanging stdio server from blocking forever).
+    pub fn new_with_timeout(
+        command: &[String],
+        read_timeout: Duration,
+    ) -> Result<Self, TransportError> {
         let mut cmd = Command::new(&command[0]);
         cmd.args(&command[1..])
             .stdin(Stdio::piped())
@@ -463,18 +569,26 @@ impl StdioTransport {
             .spawn()
             .map_err(|e| io_err(&format!("spawning {:?}", command[0]), e))?;
         let stdin = child.stdin.take();
-        let stdout = BufReader::new(
-            child
-                .stdout
-                .take()
-                .ok_or_else(|| protocol("stdio child has no stdout"))?,
-        );
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| protocol("stdio child has no stdout"))?;
         let stderr = child
             .stderr
             .take()
             .ok_or_else(|| protocol("stdio child has no stderr"))?;
-        // Drain stderr on a thread so a chatty server can never block on a
-        // full pipe. Only the first 64 KiB are kept.
+        let (tx, stdout_rx) = mpsc::sync_channel::<Result<Option<String>, TransportError>>(16);
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let item = read_line_capped(&mut reader, MAX_PAYLOAD_BYTES);
+                let stop = matches!(item, Ok(None))
+                    || matches!(item, Err(ref e) if !matches!(e, TransportError::Oversize { .. }));
+                if tx.send(item).is_err() || stop {
+                    break;
+                }
+            }
+        });
         let stderr_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let shared = Arc::clone(&stderr_text);
         std::thread::spawn(move || {
@@ -488,9 +602,7 @@ impl StdioTransport {
                             if guard.len() < STDERR_CAP_BYTES {
                                 let text = String::from_utf8_lossy(&buf[..n]);
                                 guard.push_str(&text);
-                                if guard.len() > STDERR_CAP_BYTES {
-                                    guard.truncate(STDERR_CAP_BYTES);
-                                }
+                                truncate_utf8_cap(&mut guard, STDERR_CAP_BYTES);
                             }
                         }
                     }
@@ -501,7 +613,8 @@ impl StdioTransport {
         Ok(Self {
             child,
             stdin,
-            stdout,
+            stdout_rx,
+            read_timeout,
             stderr_text,
         })
     }
@@ -545,9 +658,37 @@ impl McpTransport for StdioTransport {
     fn request(&mut self, id: u64, request_json: &str) -> Result<JsonValue, TransportError> {
         self.send_line(request_json)?;
         let expected = JsonValue::Number(id as f64);
+        let deadline = Instant::now() + self.read_timeout;
         let mut discarded = 0usize;
         loop {
-            let line = read_line_capped(&mut self.stdout, MAX_PAYLOAD_BYTES)?.ok_or_else(|| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let _ = self.child.kill();
+                return Err(io_err(
+                    "reading from stdio server",
+                    format!(
+                        "timed out after {}ms waiting for response {id}{}",
+                        self.read_timeout.as_millis(),
+                        self.stderr_snippet()
+                    ),
+                ));
+            }
+            let received = match self.stdout_rx.recv_timeout(remaining) {
+                Ok(item) => item?,
+                Err(RecvTimeoutError::Timeout) => {
+                    let _ = self.child.kill();
+                    return Err(io_err(
+                        "reading from stdio server",
+                        format!(
+                            "timed out after {}ms waiting for response {id}{}",
+                            self.read_timeout.as_millis(),
+                            self.stderr_snippet()
+                        ),
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => None,
+            };
+            let line = received.ok_or_else(|| {
                 protocol(format!(
                     "stdio server closed stdout while waiting for response {id}{}",
                     self.stderr_snippet()
@@ -653,20 +794,7 @@ fn ureq_err(context: &str, err: ureq::Error) -> TransportError {
     }
 }
 
-/// A completed HTTP response with its body capped at [`MAX_PAYLOAD_BYTES`].
-struct HttpResponse {
-    status: u16,
-    content_type: String,
-    session_id: Option<String>,
-    body: Vec<u8>,
-}
-
-fn read_capped_body(
-    response: ureq::Response,
-) -> Result<(u16, String, Option<String>, Vec<u8>), TransportError> {
-    let status = response.status();
-    let content_type = response.content_type().to_string();
-    let session_id = response.header("mcp-session-id").map(str::to_string);
+fn read_capped_body_bytes(response: ureq::Response) -> Result<Vec<u8>, TransportError> {
     let mut body = Vec::new();
     response
         .into_reader()
@@ -678,7 +806,7 @@ fn read_capped_body(
             limit: MAX_PAYLOAD_BYTES,
         });
     }
-    Ok((status, content_type, session_id, body))
+    Ok(body)
 }
 
 fn check_status(status: u16) -> Result<(), TransportError> {
@@ -709,31 +837,65 @@ fn apply_headers(
     request
 }
 
-/// POST a JSON-RPC request and return the raw HTTP response (status,
-/// content type, session id, capped body). The caller interprets the body
-/// as JSON or SSE.
-fn post_json(
+/// POST a JSON-RPC request and return the live `ureq::Response` so callers can
+/// stream `text/event-stream` responses incrementally without blocking on EOF
+/// (N-07).
+fn post_raw(
     agent: &ureq::Agent,
     url: &str,
     headers: &[RedactedHeader],
     session_id: Option<&str>,
     body: &str,
-) -> Result<HttpResponse, TransportError> {
+) -> Result<ureq::Response, TransportError> {
     let request = agent
         .post(url)
         .set("Accept", "application/json, text/event-stream")
         .set("Content-Type", "application/json");
     let request = apply_headers(request, headers, session_id);
-    let response = request
+    request
         .send_string(body)
-        .map_err(|e| ureq_err("POST JSON-RPC request", e))?;
-    let (status, content_type, new_session, body_bytes) = read_capped_body(response)?;
-    Ok(HttpResponse {
-        status,
-        content_type,
-        session_id: new_session,
-        body: body_bytes,
-    })
+        .map_err(|e| ureq_err("POST JSON-RPC request", e))
+}
+
+/// Passive cross-origin `Origin` probe for HTTP/SSE MCP endpoints (DNS
+/// rebinding / CSRF mitigation audit). Sends an unauthenticated probe with
+/// `Origin: https://untrusted.invalid`; returns `Some(status)` if accepted
+/// with 2xx, else `None`. Never fails the audit on network errors.
+pub fn probe_untrusted_origin(url: &str) -> Option<u16> {
+    let parsed = parse_url(url).ok()?;
+    check_http_target(&parsed).ok()?;
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(3))
+        .timeout_read(Duration::from_secs(5))
+        .timeout(Duration::from_secs(8))
+        .build();
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#;
+    match agent
+        .post(url)
+        .set("Accept", "application/json, text/event-stream")
+        .set("Content-Type", "application/json")
+        .set("Origin", "https://untrusted.invalid")
+        .send_string(ping)
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            if (200..300).contains(&status) {
+                return Some(status);
+            }
+            None
+        }
+        Err(ureq::Error::Status(404 | 405, _)) => match agent
+            .get(url)
+            .set("Accept", "text/event-stream")
+            .set("Origin", "https://untrusted.invalid")
+            .call()
+        {
+            Ok(resp) if (200..300).contains(&resp.status()) => Some(resp.status()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Parse a JSON-RPC response body (direct JSON) into its `result`.
@@ -822,27 +984,31 @@ impl HttpTransport {
         id: u64,
         request_json: &str,
     ) -> Result<JsonValue, TransportError> {
-        let response = post_json(
+        let response = post_raw(
             &self.agent,
             &self.url,
             &self.headers,
             self.session_id.as_deref(),
             request_json,
         )?;
-        if let Some(session) = response.session_id {
-            self.session_id = Some(session);
+        let status = response.status();
+        let content_type = response.content_type().to_string();
+        if let Some(session) = response.header("mcp-session-id") {
+            self.session_id = Some(session.to_string());
         }
-        check_status(response.status)?;
-        if response.content_type.contains("text/event-stream") {
-            let mut parser = SseParser::new(std::io::Cursor::new(response.body));
+        check_status(status)?;
+        if content_type.contains("text/event-stream") {
+            let mut parser = SseParser::new(response.into_reader());
             response_from_sse(&mut parser, id)
-        } else if response.body.is_empty() {
-            Err(protocol(format!(
-                "streamable HTTP server returned status {} with an empty body for request {id}",
-                response.status
-            )))
         } else {
-            parse_direct_response(&response.body, id)
+            let body = read_capped_body_bytes(response)?;
+            if body.is_empty() {
+                Err(protocol(format!(
+                    "streamable HTTP server returned status {status} with an empty body for request {id}"
+                )))
+            } else {
+                parse_direct_response(&body, id)
+            }
         }
     }
 
@@ -852,9 +1018,7 @@ impl HttpTransport {
         let base = parse_url(&self.url)?;
         let request = self.agent.get(&self.url).set("Accept", "text/event-stream");
         let request = apply_headers(request, &self.headers, None);
-        let response = request
-            .send_string("")
-            .map_err(|e| ureq_err("GET SSE stream", e))?;
+        let response = request.call().map_err(|e| ureq_err("GET SSE stream", e))?;
         let status = response.status();
         if status != 200 {
             return Err(TransportError::HttpStatus(
@@ -882,8 +1046,6 @@ impl HttpTransport {
     }
 
     fn request_legacy(&mut self, id: u64, request_json: &str) -> Result<JsonValue, TransportError> {
-        // Borrow the endpoint + SSE reader out of the flavour so the
-        // mutable borrow of `self` does not conflict with the POST.
         let (endpoint, mut sse) = match self.flavour.take() {
             Some(HttpFlavour::Legacy { endpoint, sse }) => (endpoint, sse),
             _ => {
@@ -904,17 +1066,20 @@ impl HttpTransport {
         endpoint: &str,
         sse: &mut SseParser<Box<dyn Read + Send + Sync>>,
     ) -> Result<JsonValue, TransportError> {
-        let response = post_json(&self.agent, endpoint, &self.headers, None, request_json)?;
-        check_status(response.status)?;
-        if response.body.is_empty() {
-            // 202 Accepted with no body: the response arrives on the SSE
-            // stream instead.
-            response_from_sse(sse, id)
-        } else if response.content_type.contains("text/event-stream") {
-            let mut parser = SseParser::new(std::io::Cursor::new(response.body));
+        let response = post_raw(&self.agent, endpoint, &self.headers, None, request_json)?;
+        let status = response.status();
+        let content_type = response.content_type().to_string();
+        check_status(status)?;
+        if content_type.contains("text/event-stream") {
+            let mut parser = SseParser::new(response.into_reader());
             response_from_sse(&mut parser, id)
         } else {
-            parse_direct_response(&response.body, id)
+            let body = read_capped_body_bytes(response)?;
+            if body.is_empty() {
+                response_from_sse(sse, id)
+            } else {
+                parse_direct_response(&body, id)
+            }
         }
     }
 }
@@ -949,28 +1114,27 @@ impl McpTransport for HttpTransport {
     fn notify(&mut self, notification_json: &str) -> Result<(), TransportError> {
         match &self.flavour {
             Some(HttpFlavour::Streamable) => {
-                let response = post_json(
+                let response = post_raw(
                     &self.agent,
                     &self.url,
                     &self.headers,
                     self.session_id.as_deref(),
                     notification_json,
                 )?;
-                if let Some(session) = response.session_id {
-                    self.session_id = Some(session);
+                let status = response.status();
+                if let Some(session) = response.header("mcp-session-id") {
+                    self.session_id = Some(session.to_string());
                 }
-                check_status(response.status)?;
+                check_status(status)?;
+                drop(response);
                 Ok(())
             }
             Some(HttpFlavour::Legacy { .. }) => {
-                // The endpoint is borrowed out for the POST; reuse the
-                // legacy request path with a throwaway id (notifications
-                // carry no id, and the server answers 202 with no body).
                 let (endpoint, sse) = match self.flavour.take() {
                     Some(HttpFlavour::Legacy { endpoint, sse }) => (endpoint, sse),
                     _ => return Err(protocol("legacy transport lost its endpoint")),
                 };
-                let response = post_json(
+                let response = post_raw(
                     &self.agent,
                     &endpoint,
                     &self.headers,
@@ -979,7 +1143,9 @@ impl McpTransport for HttpTransport {
                 );
                 self.flavour = Some(HttpFlavour::Legacy { endpoint, sse });
                 let response = response?;
-                check_status(response.status)?;
+                let status = response.status();
+                check_status(status)?;
+                drop(response);
                 Ok(())
             }
             None => {
@@ -1141,5 +1307,116 @@ mod tests {
         let request = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
         let result = transport.request(1, request);
         assert!(result.is_ok(), "stray-id discard failed: {result:?}");
+    }
+
+    #[test]
+    fn url_parser_blocks_userinfo_query_differential_backslash_and_ipv6_endpoint() {
+        let q = parse_url("http://attacker.com?@127.0.0.1:8080/x").unwrap();
+        assert_eq!(q.host, "attacker.com");
+        assert_eq!(q.port, 80);
+        let h = parse_url("http://attacker.com#@127.0.0.1:8080/x").unwrap();
+        assert_eq!(h.host, "attacker.com");
+        assert_eq!(h.port, 80);
+        let base_v4 = parse_url("http://127.0.0.1:8080/sse").unwrap();
+        assert!(resolve_endpoint(&base_v4, "http://attacker.com?@127.0.0.1:8080/x").is_err());
+        assert!(resolve_endpoint(&base_v4, "http://attacker.com#@127.0.0.1:8080/x").is_err());
+        assert!(parse_url("http://user:pass@127.0.0.1:8080/x").is_err());
+        assert!(parse_url("http://127.0.0.1\\@example.com/x").is_err());
+        assert!(parse_url("http://127.0.0.1:8080/bad\tpath").is_err());
+        let base_v6 = parse_url("http://[::1]:8080/sse").unwrap();
+        assert_eq!(base_v6.origin(), "http://[::1]:8080");
+        assert_eq!(
+            resolve_endpoint(&base_v6, "/messages").unwrap(),
+            "http://[::1]:8080/messages"
+        );
+        assert!(resolve_endpoint(&base_v6, "//evil.example/messages").is_err());
+        assert!(resolve_endpoint(&base_v6, "HTTP://evil.example/messages").is_err());
+        assert!(resolve_endpoint(&base_v6, "http://evil.example?@[::1]:8080/messages").is_err());
+    }
+
+    #[test]
+    fn sse_parser_rejects_comment_and_interleaved_non_data_floods() {
+        let flood = ": keepalive\n".repeat(MAX_DISCARDED_HEARTBEATS + 2);
+        let mut parser = SseParser::new(Cursor::new(flood));
+        assert!(matches!(
+            parser.next_event(),
+            Err(TransportError::Protocol(_))
+        ));
+
+        // Interleaved id: + comment lines without blank line must also fail closed.
+        let mut interleaved = String::new();
+        for i in 0..=MAX_DISCARDED_HEARTBEATS {
+            interleaved.push_str(&format!("id: {i}\n: keepalive\n"));
+        }
+        let mut parser = SseParser::new(Cursor::new(interleaved));
+        assert!(matches!(
+            parser.next_event(),
+            Err(TransportError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn stderr_utf8_truncation_never_splits_multibyte_char() {
+        // N-04: 65,535 ASCII bytes + 4-byte emoji crosses the 64 KiB boundary.
+        let mut buf = "a".repeat(STDERR_CAP_BYTES - 1);
+        buf.push('😀');
+        assert_eq!(buf.len(), STDERR_CAP_BYTES + 3);
+        truncate_utf8_cap(&mut buf, STDERR_CAP_BYTES);
+        assert_eq!(buf.len(), STDERR_CAP_BYTES - 1);
+        assert!(buf.chars().all(|c| c == 'a'));
+    }
+
+    #[test]
+    fn stdio_hang_times_out() {
+        // Item 11 (REL-1) / Test #11: silent stdio server must time out without hanging.
+        let mock = mock_server_path();
+        assert!(
+            mock.exists(),
+            "mock server binary missing: {}",
+            mock.display()
+        );
+        let mock = mock.to_str().unwrap();
+        let mut transport = StdioTransport::new_with_timeout(
+            &[mock.to_string(), "hang".to_string()],
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        let start = Instant::now();
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        let err = transport.request(1, request).unwrap_err();
+        assert!(
+            matches!(err, TransportError::Io(ref m) if m.contains("timed out")),
+            "expected timeout Io error, got {err:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "stdio timeout took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn stdio_slow_list_over_timeout() {
+        // Item 11 (REL-1) / Test #11: server answers initialize then stalls on tools/list.
+        let mock = mock_server_path();
+        assert!(
+            mock.exists(),
+            "mock server binary missing: {}",
+            mock.display()
+        );
+        let mock = mock.to_str().unwrap();
+        let mut transport = StdioTransport::new_with_timeout(
+            &[mock.to_string(), "slow_list".to_string()],
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        assert!(transport.request(1, init_req).is_ok());
+        let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+        let err = transport.request(2, list_req).unwrap_err();
+        assert!(
+            matches!(err, TransportError::Io(ref m) if m.contains("timed out")),
+            "expected timeout on stalled tools/list, got {err:?}"
+        );
     }
 }

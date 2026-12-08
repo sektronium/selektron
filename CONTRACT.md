@@ -101,14 +101,14 @@ artifact path otherwise). Never emit a SARIF result without `locations`.
 
 ## CLI interface (M2 implements exactly; M4 documents exactly this)
 - `selektron intake --server-command <cmd...> | --server-url <url>
-  [--policy <file>] --out <dir> [--fail-on-change]`
+  [--policy <file> [--policy-sha256 <hex>]] --out <dir> [--fail-on-change] [--header-env <SPEC>...]`
   Inventories paginated tools/resources (duplicate/truncation detection),
   writes/compares pin manifest (`manifest.json` in --out). Exit 2 on drift
   when `--fail-on-change`; 0 when manifest written/unchanged; 3 transport;
   4 config/schema.
 - `selektron audit --server-command <cmd...> | --server-url <url>
-  --policy <file> --manifest <file> --out <dir>
-  [--fail-on <error|high|medium|low|never>] [--header-env <NAME>...]`
+  --policy <file> [--policy-sha256 <hex>] --manifest <file> --out <dir>
+  [--fail-on <error|high|medium|low|never>] [--header-env <SPEC>...] [--sarif-anchor <path:line>]`
   Runs probes mediated by the policy engine with re-pinning before/after each
   call; writes `decisions.jsonl`, `findings.json`, `report.md`,
   `results.sarif` in --out. Exit per contract (0/1/2/3/4).

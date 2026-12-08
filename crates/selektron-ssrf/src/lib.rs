@@ -45,9 +45,11 @@
 //! | `2001:db8::/32` | Documentation | RFC 3849 |
 //! | `3fff::/20` | Documentation | RFC 9637 |
 //! | `2002::/16` | Reserved | RFC 3056 (6to4) |
+//! | `5f00::/16` | Reserved | RFC 9602 (SRv6 SIDs, non-globally-reachable) |
 //! | `64:ff9b:1::/48` | Reserved | RFC 8215 (NAT64 local-use) |
 //! | `fc00::/7` | Private | RFC 4193 (unique-local) |
 //! | `fe80::/10` | LinkLocal | RFC 4291 |
+//! | `fec0::/10` | Reserved | RFC 3879 (deprecated site-local, non-globally-reachable) |
 //! | `ff00::/8` | Multicast | RFC 4291 |
 //!
 //! IPv4-mapped IPv6 (`::ffff:0:0/96`), IPv4-translated IPv6
@@ -369,6 +371,11 @@ const V6_NONPUBLIC: &[(u128, u128, IpClass)] = &[
         IpClass::Reserved,
     ),
     (
+        v6net([0x5f00, 0, 0, 0, 0, 0, 0, 0], 16).0,
+        v6net([0x5f00, 0, 0, 0, 0, 0, 0, 0], 16).1,
+        IpClass::Reserved,
+    ),
+    (
         v6net([0x0064, 0xff9b, 1, 0, 0, 0, 0, 0], 48).0,
         v6net([0x0064, 0xff9b, 1, 0, 0, 0, 0, 0], 48).1,
         IpClass::Reserved,
@@ -382,6 +389,11 @@ const V6_NONPUBLIC: &[(u128, u128, IpClass)] = &[
         v6net([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10).0,
         v6net([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10).1,
         IpClass::LinkLocal,
+    ),
+    (
+        v6net([0xfec0, 0, 0, 0, 0, 0, 0, 0], 10).0,
+        v6net([0xfec0, 0, 0, 0, 0, 0, 0, 0], 10).1,
+        IpClass::Reserved,
     ),
     (
         v6net([0xff00, 0, 0, 0, 0, 0, 0, 0], 8).0,
@@ -472,14 +484,11 @@ pub fn parse_ip(input: &str) -> Result<IpAddr, ParseIpError> {
     input.parse::<IpAddr>().map_err(|_| ParseIpError::InvalidIp)
 }
 
-/// Parse an IP literal, also accepting the historic alternate IPv4 forms
-/// that bypass naive string checks (`"2130706433"`, `"0x7f.0.0.1"`,
+/// Parse an IP literal, also accepting POSIX/BSD `inet_aton` alternate IPv4
+/// forms of 1 to 4 dot-separated parts (`"127.1"`, `"127.0.1"`, `"0x7f.1"`,
+/// `"0177.1"`, `"017700000001"`, `"2130706433"`, `"0x7f.0.0.1"`,
 /// `"0177.0.0.1"`). Standard notation is tried first. Returns `None` for
 /// DNS names and anything unparsable.
-///
-/// Accepted alternate forms (each octet parsed as decimal, `0x`-prefixed
-/// hex, or leading-`0` octal, and required to fit in one octet):
-/// a single decimal/hex 32-bit value, or four dot-separated parts.
 #[must_use]
 pub fn parse_ip_lenient(input: &str) -> Option<IpAddr> {
     if let Ok(addr) = input.parse::<IpAddr>() {
@@ -488,11 +497,10 @@ pub fn parse_ip_lenient(input: &str) -> Option<IpAddr> {
     if input.is_empty() || input.len() > 45 {
         return None;
     }
-    // Count dot-separated parts without allocating (no_std, no heap).
     let mut parts = [""; 4];
     let mut count = 0;
     for part in input.split('.') {
-        if count >= 4 {
+        if count >= 4 || part.is_empty() {
             return None;
         }
         parts[count] = part;
@@ -500,13 +508,34 @@ pub fn parse_ip_lenient(input: &str) -> Option<IpAddr> {
     }
     match count {
         1 => {
-            let value = parse_u32_maybe_hex(parts[0])?;
+            let value = parse_inet_aton_part(parts[0])?;
             Some(IpAddr::V4(Ipv4Addr::from(value)))
+        }
+        2 => {
+            let a = parse_inet_aton_part(parts[0])?;
+            let b = parse_inet_aton_part(parts[1])?;
+            if a > 0xff || b > 0x00ff_ffff {
+                return None;
+            }
+            Some(IpAddr::V4(Ipv4Addr::from((a << 24) | b)))
+        }
+        3 => {
+            let a = parse_inet_aton_part(parts[0])?;
+            let b = parse_inet_aton_part(parts[1])?;
+            let c = parse_inet_aton_part(parts[2])?;
+            if a > 0xff || b > 0xff || c > 0xffff {
+                return None;
+            }
+            Some(IpAddr::V4(Ipv4Addr::from((a << 24) | (b << 16) | c)))
         }
         4 => {
             let mut octets = [0u8; 4];
             for (i, part) in parts.iter().enumerate() {
-                octets[i] = parse_octet(part)?;
+                let value = parse_inet_aton_part(part)?;
+                if value > 0xff {
+                    return None;
+                }
+                octets[i] = value as u8;
             }
             Some(IpAddr::V4(Ipv4Addr::from(octets)))
         }
@@ -514,45 +543,28 @@ pub fn parse_ip_lenient(input: &str) -> Option<IpAddr> {
     }
 }
 
-/// Parse a bare integer that may be decimal (`"2130706433"`) or hex
-/// (`"0x7f000001"`). Leading `+`/`-` and whitespace are rejected.
-fn parse_u32_maybe_hex(s: &str) -> Option<u32> {
+/// Parse one `inet_aton` numeric component in decimal, `0x`/`0X` hex, or
+/// leading-`0` octal. Leading `+`/`-` and whitespace are rejected; invalid
+/// octal digits (`8`/`9`) fail closed.
+fn parse_inet_aton_part(s: &str) -> Option<u32> {
     if s.is_empty() {
         return None;
     }
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        if hex.is_empty() || hex.len() > 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         u32::from_str_radix(hex, 16).ok()
+    } else if s.len() > 1 && s.starts_with('0') {
+        if !s.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return None;
+        }
+        u32::from_str_radix(s, 8).ok()
     } else {
         if !s.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         s.parse::<u32>().ok()
-    }
-}
-
-/// Parse one IPv4 octet in decimal, `0x` hex, or leading-`0` octal form.
-fn parse_octet(s: &str) -> Option<u8> {
-    if s.is_empty() || s.len() > 4 {
-        return None;
-    }
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        if hex.is_empty() || hex.len() > 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        u8::from_str_radix(hex, 16).ok()
-    } else if s.len() > 1 && s.starts_with('0') {
-        if !s.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        u8::from_str_radix(s, 8).ok()
-    } else {
-        if !s.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        s.parse::<u8>().ok()
     }
 }
 
@@ -815,6 +827,22 @@ pub fn classify_ip_or_cidr(input: &str) -> Result<IpClass, ParseIpError> {
     }
 }
 
+/// Classify a string holding either a single IP address (including lenient
+/// `inet_aton` IPv4 forms such as `"127.1"`, `"0x7f.1"`, `"017700000001"`)
+/// or a CIDR (`"10.0.0.0/8"`).
+pub fn classify_ip_or_cidr_lenient(input: &str) -> Result<IpClass, ParseIpError> {
+    if input.trim().is_empty() {
+        return Err(ParseIpError::EmptyInput);
+    }
+    if input.contains('/') {
+        parse_cidr(input).map(|cidr| classify_cidr(&cidr))
+    } else {
+        parse_ip_lenient(input)
+            .map(|ip| classify(&ip))
+            .ok_or(ParseIpError::InvalidIp)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -847,7 +875,8 @@ mod tests {
         assert_eq!(classify(&v4("169.254.1.1")), IpClass::LinkLocal);
         assert_eq!(classify(&v6("fe80::1")), IpClass::LinkLocal);
         assert_eq!(classify(&v6("febf::1")), IpClass::LinkLocal);
-        assert_eq!(classify(&v6("fec0::1")), IpClass::Public);
+        // D-1: fec0::/10 (RFC 3879 deprecated site-local) is non-public per IANA.
+        assert_eq!(classify(&v6("fec0::1")), IpClass::Reserved);
         // Metadata is checked before link-local.
         assert_eq!(classify(&v4("169.254.169.254")), IpClass::Metadata);
         assert_eq!(classify(&v4("169.254.169.253")), IpClass::LinkLocal);
@@ -974,18 +1003,58 @@ mod tests {
 
     #[test]
     fn lenient_ipv4_forms() {
-        // Hex / decimal / octal alternate forms (classic SSRF bypasses).
         assert_eq!(parse_ip_lenient("0x7f.0.0.1"), Some(v4("127.0.0.1")));
         assert_eq!(parse_ip_lenient("2130706433"), Some(v4("127.0.0.1")));
         assert_eq!(parse_ip_lenient("0x7f000001"), Some(v4("127.0.0.1")));
         assert_eq!(parse_ip_lenient("0177.0.0.1"), Some(v4("127.0.0.1")));
         assert_eq!(parse_ip_lenient("127.0.0.1"), Some(v4("127.0.0.1")));
+        assert_eq!(parse_ip_lenient("127.1"), Some(v4("127.0.0.1")));
+        assert_eq!(parse_ip_lenient("127.0.1"), Some(v4("127.0.0.1")));
+        assert_eq!(parse_ip_lenient("0x7f.1"), Some(v4("127.0.0.1")));
+        assert_eq!(parse_ip_lenient("0177.1"), Some(v4("127.0.0.1")));
+        assert_eq!(parse_ip_lenient("017700000001"), Some(v4("127.0.0.1")));
+        assert_eq!(parse_ip_lenient("1.2.3"), Some(v4("1.2.0.3")));
         assert_eq!(parse_ip_lenient("example.com"), None);
         assert_eq!(parse_ip_lenient(""), None);
-        assert_eq!(parse_ip_lenient("1.2.3"), None);
+        assert_eq!(parse_ip_lenient("1.2.3.4.5"), None);
+        assert_eq!(parse_ip_lenient("127.0.0.1."), None);
         assert_eq!(parse_ip_lenient("256.0.0.1"), None);
         assert_eq!(parse_ip_lenient("0x100.0.0.1"), None);
-        assert_eq!(parse_ip_lenient("08.0.0.1"), None); // invalid octal digit
+        assert_eq!(parse_ip_lenient("0x100000000"), None);
+        assert_eq!(parse_ip_lenient("08.0.0.1"), None);
+        assert_eq!(parse_ip_lenient("127.65536.1"), None);
+        assert_eq!(parse_ip_lenient("127.0.65536"), None);
+        assert_eq!(parse_ip_lenient("127.16777216"), None);
+    }
+
+    #[test]
+    fn srv6_and_sitelocal_and_lenient_classify_regression() {
+        assert_eq!(classify(&v6("5f00::1")), IpClass::Reserved);
+        assert_eq!(classify(&v6("5eff:ffff::1")), IpClass::Public);
+        assert_eq!(classify(&v6("6000::1")), IpClass::Public);
+        assert_eq!(
+            classify_cidr(&parse_cidr("5f00::/16").unwrap()),
+            IpClass::Reserved
+        );
+        assert_eq!(
+            classify_cidr(&parse_cidr("fec0::/10").unwrap()),
+            IpClass::Reserved
+        );
+        assert_eq!(classify_ip_or_cidr_lenient("127.1"), Ok(IpClass::Loopback));
+        assert_eq!(classify_ip_or_cidr_lenient("0x7f.1"), Ok(IpClass::Loopback));
+        assert_eq!(
+            classify_ip_or_cidr_lenient("017700000001"),
+            Ok(IpClass::Loopback)
+        );
+        assert_eq!(classify_ip_or_cidr_lenient("8.8.8.8"), Ok(IpClass::Public));
+        assert_eq!(
+            classify_ip_or_cidr_lenient("10.0.0.0/8"),
+            Ok(IpClass::Private)
+        );
+        assert_eq!(
+            classify_ip_or_cidr_lenient("not-an-ip"),
+            Err(ParseIpError::InvalidIp)
+        );
     }
 
     #[test]

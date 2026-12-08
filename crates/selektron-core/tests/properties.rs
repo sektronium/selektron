@@ -78,6 +78,7 @@ fn arb_tool_rule() -> impl Strategy<Value = ToolRule> {
             0..2,
         )),
         prop::option::of(any::<bool>()),
+        prop::option::of(any::<bool>()),
     )
         .prop_map(
             |(
@@ -86,6 +87,7 @@ fn arb_tool_rule() -> impl Strategy<Value = ToolRule> {
                 string_patterns,
                 numeric_bounds,
                 check_urls_for_ssrf,
+                canonicalize_paths,
             )| {
                 ToolRule {
                     path_prefixes,
@@ -93,6 +95,7 @@ fn arb_tool_rule() -> impl Strategy<Value = ToolRule> {
                     string_patterns,
                     numeric_bounds,
                     check_urls_for_ssrf,
+                    canonicalize_paths,
                 }
             },
         )
@@ -193,8 +196,16 @@ fn allows(engine: &CompiledPolicy, tool: &str, args: &JsonValue) -> bool {
         .is_allow()
 }
 
+fn default_1024_config() -> ProptestConfig {
+    let mut cfg = ProptestConfig::default();
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        cfg.cases = 1024;
+    }
+    cfg
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::default())]
+    #![proptest_config(default_1024_config())]
 
     #[test]
     fn compose_is_commutative(a in arb_policy(), b in arb_policy()) {
@@ -286,6 +297,7 @@ proptest! {
         let _ = ssrf::parse_ip(&text);
         let _ = ssrf::parse_cidr(&text);
         let _ = ssrf::classify_ip_or_cidr(&text);
+        let _ = ssrf::classify_ip_or_cidr_lenient(&text);
         let _ = ssrf::parse_ip_lenient(&text);
         if let Ok(addr) = ssrf::parse_ip(&text) {
             let _ = ssrf::classify(&addr);
@@ -299,5 +311,80 @@ proptest! {
     fn policy_from_json_is_total(text in any::<String>()) {
         let _ = Policy::from_json(&text);
         let _ = selektron_core::Manifest::from_json(&text);
+    }
+
+    #[test]
+    fn f1_percent_encoded_loopback_hosts_never_allow(octet in 0u8..=255u8) {
+        let engine = Policy::from_json(
+            r#"{"policy_version": 1, "tool_rules": {"fetch": {"check_urls_for_ssrf": true}}}"#,
+        )
+        .unwrap()
+        .into_compiled()
+        .unwrap();
+        let url = format!("http://%31%32%37.0.0.{octet}/");
+        let args = JsonValue::Object(vec![("url".to_string(), JsonValue::String(url))]);
+        let decision = engine.evaluate(&EvaluationInput {
+            tool_name: "fetch",
+            args: &args,
+            tool_definition: None,
+            manifest: None,
+        });
+        prop_assert!(!decision.is_allow());
+    }
+
+    #[test]
+    fn f2_object_values_in_url_or_path_never_allow(pairs in arb_json_object()) {
+        let engine = Policy::from_json(
+            r#"{"policy_version": 1, "tool_rules": {"t": {"path_prefixes": ["/public/"], "check_urls_for_ssrf": true}}}"#,
+        )
+        .unwrap()
+        .into_compiled()
+        .unwrap();
+        for field in ["url", "path"] {
+            let args = JsonValue::Object(vec![(
+                field.to_string(),
+                JsonValue::Object(pairs.clone()),
+            )]);
+            let decision = engine.evaluate(&EvaluationInput {
+                tool_name: "t",
+                args: &args,
+                tool_definition: None,
+                manifest: None,
+            });
+            prop_assert!(!decision.is_allow());
+        }
+    }
+
+    #[test]
+    fn normalize_ssrf_host_cf_fullwidth_pct_never_allows_non_public(
+        cf in prop::sample::select(vec![
+            '\u{00AD}', '\u{034F}', '\u{180E}', '\u{200B}', '\u{2060}',
+            '\u{2061}', '\u{2062}', '\u{2063}', '\u{2064}', '\u{FE00}',
+            '\u{FE0F}', '\u{FEFF}',
+        ]),
+        scheme in prop::sample::select(vec!["http://", "https://", "http:/", "http:", "ws:/"]),
+        use_fullwidth in any::<bool>(),
+        octet in 0u8..=255u8,
+    ) {
+        let engine = Policy::from_json(
+            r#"{"policy_version": 1, "tool_rules": {"fetch": {"check_urls_for_ssrf": true}}}"#,
+        )
+        .unwrap()
+        .into_compiled()
+        .unwrap();
+        let host = if use_fullwidth {
+            format!("\u{FF11}\u{FF12}\u{FF17}.0.0.{octet}{cf}")
+        } else {
+            format!("127.0.0.{octet}{cf}")
+        };
+        let url = format!("{scheme}{host}/");
+        let args = JsonValue::Object(vec![("url".to_string(), JsonValue::String(url))]);
+        let decision = engine.evaluate(&EvaluationInput {
+            tool_name: "fetch",
+            args: &args,
+            tool_definition: None,
+            manifest: None,
+        });
+        prop_assert!(!decision.is_allow());
     }
 }

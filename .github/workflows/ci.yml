@@ -1,30 +1,15 @@
 # selektron CI
 #
-# Path filters skip runs on docs-only changes, but never for changes under
-# crates/, Cargo.toml, Cargo.lock, action.yml, or .github/workflows.
-#
-# Caveat (see .github/ruleset-notes.md): if ci.yml jobs are required
-# status checks on main, a docs-only PR produces no check runs, which a
-# required-check rule treats as "expected" and can block merge. If that
-# bites, drop the paths-ignore filter below rather than weakening the
-# ruleset.
+# Runs on every push and pull_request to main without `paths-ignore` (A-26 /
+# C-02 resolution): required status checks in the main Branch Ruleset must
+# always report on docs-only PRs rather than stalling in "Expected" state.
 name: CI
 
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - ".github/ISSUE_TEMPLATE/**"
-      - ".github/ruleset-notes.md"
   pull_request:
     branches: [main]
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - ".github/ISSUE_TEMPLATE/**"
-      - ".github/ruleset-notes.md"
 
 permissions:
   contents: read
@@ -70,13 +55,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.100.1"
-      # Proptest properties (Policy::compose lattice laws, fail-closed
-      # totality, digest key-order invariance) run as part of
-      # `cargo test --workspace`; this job re-runs the suite with a
-      # higher case count so properties get a dedicated, visible gate.
-      - run: cargo test --workspace
+      # Dedicated proptest gate aligned with Documento Norteador v0.1.1 §5/§7 (1024 cases).
+      - run: cargo test -p selektron-core --test properties
         env:
-          PROPTEST_CASES: "256"
+          PROPTEST_CASES: "1024"
 
   hygiene:
     name: hygiene

@@ -11,43 +11,43 @@
 # Inputs reach run: steps EXCLUSIVELY via env: — never interpolated into
 # run: blocks. Third-party Actions are not used by this file at all.
 #
-# Deviation from the Documento Norteador §6.1, recorded: the PDF describes
-# the Action accepting server-command + server-url together to spawn a
-# local HTTP server on 127.0.0.1. The coordination contract (CONTRACT.md,
-# which governs on disagreement) defines the CLI transport selector as
-# exclusive — --server-command OR --server-url — so this Action passes
-# through exactly one transport selector and fails closed (exit 4) when
-# both or neither are given. No background server is spawned by the
-# Action in v0.1.0: --server-command runs the server as a stdio child
-# process of the CLI itself, and --server-url talks to an already-running
-# server.
+# Transport modes (PDF §6.1 & §4.4):
+# * server-command only      -> stdio child process managed by the CLI;
+# * server-url only          -> already-running HTTP/SSE MCP server;
+# * server-command+server-url -> spawns a local loopback HTTP/SSE server on
+#   127.0.0.1 / [::1] with bounded stderr (64 KiB), bounded healthcheck, and
+#   guaranteed teardown via trap EXIT.
 name: "selektron MCP audit"
 description: "Run selektron (deterministic MCP audit, policy containment, SSRF protection) against an MCP server and emit SARIF."
 author: "sektronium"
 
 inputs:
   server-command:
-    description: "Command (split on whitespace) that starts the MCP server on stdio, e.g. './my-mcp-server'. Mutually exclusive with server-url: set exactly one of server-command / server-url."
+    description: "Command (split on whitespace) that starts the MCP server on stdio, or spawns a local loopback HTTP server when combined with server-url (PDF §6.1)."
     required: false
     default: ""
   server-url:
-    description: "URL of an already-running MCP server (Streamable HTTP or Legacy HTTP+SSE), e.g. 'http://127.0.0.1:8080/mcp'. Mutually exclusive with server-command."
+    description: "URL of an MCP server (Streamable HTTP or Legacy HTTP+SSE), e.g. 'http://127.0.0.1:8080/mcp'. When combined with server-command, must target loopback (127.0.0.1 or [::1])."
     required: false
     default: ""
   server-headers-env:
-    description: "Comma-separated names of environment variables holding sensitive headers, passed to the CLI as repeated --header-env flags. Header values are never logged; they are read only from the named environment variables."
+    description: "Comma-separated env specs (`NAME` or `HEADER=ENV_VAR`) holding sensitive headers, passed to both intake and audit as repeated --header-env flags. Header values are never logged."
     required: false
     default: ""
   policy:
     description: "Path to the policy file (policy_version 1). Required for audit mode."
     required: false
     default: "policy.json"
-  manifest:
-    description: "Path to the pinned tool manifest (manifest_version 1) produced by 'selektron intake'. Required for audit mode."
+  policy-sha256:
+    description: "Optional expected RFC 8785 SHA-256 hex digest of the policy file (64 hex chars, PDF §1.1)."
     required: false
-    default: "manifest.json"
+    default: ""
+  manifest:
+    description: "Path to the pinned tool manifest (manifest_version 1) produced by 'selektron intake'. Defaults to 'selektron-out/manifest.json' to match out-dir (A-05)."
+    required: false
+    default: "selektron-out/manifest.json"
   out-dir:
-    description: "Directory where the CLI writes decisions.jsonl, findings.json, report.md and results.sarif."
+    description: "Directory where the CLI writes manifest.json (intake) or decisions.jsonl, findings.json, report.md and results.sarif (audit)."
     required: false
     default: "selektron-out"
   fail-on:
@@ -67,7 +67,7 @@ inputs:
     required: false
     default: "selektron"
   binary-path:
-    description: "Optional path to a locally built selektron binary. When set, the release download is skipped (used by audit-demo.yml before any release exists)."
+    description: "Optional path to a locally built selektron binary. When set, release download and SHA256SUMS verification are skipped (intended for pre-release local CI demo only)."
     required: false
     default: ""
 
@@ -92,6 +92,10 @@ runs:
       run: |
         set -euo pipefail
         if [ -n "${INPUT_BINARY_PATH}" ]; then
+          # A-28 guard: binary-path intentionally bypasses release download and
+          # SHA256SUMS verification ONLY for pre-release local CI demos
+          # (audit-demo.yml). `selektron hygiene` forbids `binary-path:` in all
+          # other workflows; never set this input in production workflows.
           if [ ! -x "${INPUT_BINARY_PATH}" ]; then
             echo "::error::binary-path '${INPUT_BINARY_PATH}' is not an executable file."
             exit 4
@@ -121,40 +125,80 @@ runs:
       shell: bash
       env:
         SELEKTRON_BIN: ${{ steps.binary.outputs.path }}
+        ACTION_REPOSITORY: ${{ github.action_repository }}
         INPUT_MODE: ${{ inputs.mode }}
         INPUT_SERVER_COMMAND: ${{ inputs.server-command }}
         INPUT_SERVER_URL: ${{ inputs.server-url }}
         INPUT_SERVER_HEADERS_ENV: ${{ inputs.server-headers-env }}
         INPUT_POLICY: ${{ inputs.policy }}
+        INPUT_POLICY_SHA256: ${{ inputs.policy-sha256 }}
         INPUT_MANIFEST: ${{ inputs.manifest }}
         INPUT_OUT_DIR: ${{ inputs.out-dir }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         INPUT_FAIL_ON_CHANGE: ${{ inputs.fail-on-change }}
       run: |
         set -euo pipefail
+        srv_pid=""
+        cleanup() {
+          if [ -n "${srv_pid}" ]; then
+            kill -TERM "${srv_pid}" 2>/dev/null || true
+            wait "${srv_pid}" 2>/dev/null || true
+          fi
+        }
+        trap cleanup EXIT
+
         if [ "${INPUT_MODE}" != "audit" ] && [ "${INPUT_MODE}" != "intake" ]; then
           echo "::error::mode must be 'audit' or 'intake'."
           exit 4
         fi
-        if [ -n "${INPUT_SERVER_COMMAND}" ] && [ -n "${INPUT_SERVER_URL}" ]; then
-          echo "::error::Set exactly one of server-command / server-url, not both."
-          exit 4
-        fi
         if [ -z "${INPUT_SERVER_COMMAND}" ] && [ -z "${INPUT_SERVER_URL}" ]; then
-          echo "::error::Set exactly one of server-command (stdio server) or server-url (running HTTP server)."
+          echo "::error::Set server-command (stdio), server-url (running HTTP), or both (local loopback HTTP spawn)."
           exit 4
         fi
         mkdir -p "${INPUT_OUT_DIR}"
         args=()
-        if [ -n "${INPUT_SERVER_COMMAND}" ]; then
-          # server-command is split on whitespace only. Commands needing
-          # quoting or shell features are not supported here; use
-          # server-url against an already-running server instead.
+        if [ -n "${INPUT_SERVER_COMMAND}" ] && [ -n "${INPUT_SERVER_URL}" ]; then
+          # PDF §6.1 / D-3: spawn local loopback HTTP server with 64 KiB stderr cap,
+          # bounded healthcheck, and guaranteed trap EXIT teardown.
+          case "${INPUT_SERVER_URL}" in
+            http://127.0.0.1:*|http://127.0.0.1/*|https://127.0.0.1:*|https://127.0.0.1/*|http://\[::1\]:*|https://\[::1\]:*) ;;
+            *)
+              echo "::error::Local spawn mode (server-command + server-url) allows only loopback (127.0.0.1 or [::1])."
+              exit 4
+              ;;
+          esac
+          read -r -a server_cmd <<< "${INPUT_SERVER_COMMAND}"
+          err_log="${RUNNER_TEMP}/selektron-local-server.stderr"
+          # Capture first 64 KiB of stderr and drain the remainder to /dev/null so the server never receives SIGPIPE.
+          "${server_cmd[@]}" >/dev/null 2> >( { head -c 65536 > "${err_log}"; cat > /dev/null; } ) &
+          srv_pid=$!
+          ready=0
+          for _ in $(seq 1 30); do
+            if ! kill -0 "${srv_pid}" 2>/dev/null; then
+              echo "::error::Local MCP server exited before becoming ready."
+              exit 3
+            fi
+            probe_rc=0
+            curl -fsS --max-time 1 -o /dev/null "${INPUT_SERVER_URL}" 2>/dev/null || probe_rc=$?
+            # 0 = 2xx, 22 = HTTP 4xx/5xx (server is listening and answered HTTP).
+            if [ "${probe_rc}" -eq 0 ] || [ "${probe_rc}" -eq 22 ]; then
+              ready=1
+              break
+            fi
+            sleep 0.25
+          done
+          if [ "${ready}" -ne 1 ]; then
+            echo "::error::Local MCP server failed healthcheck on ${INPUT_SERVER_URL}."
+            exit 3
+          fi
+          args+=(--server-url "${INPUT_SERVER_URL}")
+        elif [ -n "${INPUT_SERVER_COMMAND}" ]; then
           read -r -a server_cmd <<< "${INPUT_SERVER_COMMAND}"
           args+=(--server-command "${server_cmd[@]}")
         else
           args+=(--server-url "${INPUT_SERVER_URL}")
         fi
+
         if [ -n "${INPUT_SERVER_HEADERS_ENV}" ]; then
           IFS=',' read -r -a header_names <<< "${INPUT_SERVER_HEADERS_ENV}"
           for name in "${header_names[@]}"; do
@@ -164,24 +208,45 @@ runs:
             fi
           done
         fi
+
         if [ "${INPUT_MODE}" = "audit" ]; then
           if [ -z "${INPUT_POLICY}" ] || [ -z "${INPUT_MANIFEST}" ]; then
             echo "::error::Audit mode requires policy and manifest inputs."
             exit 4
           fi
           args=(audit "${args[@]}" --policy "${INPUT_POLICY}" --manifest "${INPUT_MANIFEST}" --out "${INPUT_OUT_DIR}" --fail-on "${INPUT_FAIL_ON}")
+          if [ -n "${INPUT_POLICY_SHA256}" ]; then
+            args+=(--policy-sha256 "${INPUT_POLICY_SHA256}")
+          fi
+          # A-09 / PDF §3.3: anchor SARIF findings to the calling workflow's uses: line.
+          if [ -n "${GITHUB_WORKFLOW_REF:-}" ]; then
+            wf_rel="${GITHUB_WORKFLOW_REF#*/*/}"
+            wf_rel="${wf_rel%@*}"
+            if [ -f "${wf_rel}" ]; then
+              if [ -n "${ACTION_REPOSITORY:-}" ]; then
+                anchor_pat="^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*['\"]?(${ACTION_REPOSITORY}@|\\./action\\.yml)"
+              else
+                anchor_pat="^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*['\"]?\\./action\\.yml"
+              fi
+              wf_line="$(grep -nE "${anchor_pat}" "${wf_rel}" | head -n 1 | cut -d: -f1 || true)"
+              if [ -n "${wf_line}" ]; then
+                args+=(--sarif-anchor "${wf_rel}:${wf_line}")
+              fi
+            fi
+          fi
         else
           args=(intake "${args[@]}" --out "${INPUT_OUT_DIR}")
           if [ -n "${INPUT_POLICY}" ]; then
             args+=(--policy "${INPUT_POLICY}")
+            if [ -n "${INPUT_POLICY_SHA256}" ]; then
+              args+=(--policy-sha256 "${INPUT_POLICY_SHA256}")
+            fi
           fi
           if [ "${INPUT_FAIL_ON_CHANGE}" = "true" ]; then
             args+=(--fail-on-change)
           fi
         fi
-        # Capture the CLI exit code so the summary and outputs are still
-        # produced when the audit finds violations (exit 1) or drift
-        # (exit 2); the step then exits with that same code.
+
         set +e
         "${SELEKTRON_BIN}" "${args[@]}"
         rc=$?

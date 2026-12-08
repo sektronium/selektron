@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a command N times; report wall time (p50/p95) and peak RSS per run.
+"""Run a command N times; report wall time (p50/p95), peak RSS, and host load.
 
 Peak RSS comes from os.wait4() rusage of the direct child only (ru_maxrss,
 KiB on Linux). Grandchildren (e.g. a mock server spawned by the audited
@@ -8,6 +8,10 @@ engines and is recorded in the output. /usr/bin/time -v is NOT installed in
 this VM, which is why this helper exists instead of the north-star's
 preferred tool; the deviation is recorded in benches/vs_python.sh output
 and in docs/SCOREBOARD.md.
+
+Host load records both loadavg (1m/5m/15m) and concurrent `cargo`/`rustc`
+process counts scanned from `/proc` (Item 23c / Test #26) so contended runs
+are immediately visible in the JSON output.
 
 Usage: measure.py --runs N --label NAME -- cmd...
 Prints one JSON object to stdout.
@@ -18,18 +22,55 @@ import json
 import os
 import statistics
 import subprocess
-import sys
 import time
 
 
 def percentile(sorted_values, pct):
-    # Nearest-rank percentile.
     if not sorted_values:
         return None
     import math
 
     rank = math.ceil(pct / 100.0 * len(sorted_values))
     return sorted_values[max(0, min(rank - 1, len(sorted_values) - 1))]
+
+
+def count_cargo_rustc_procs():
+    """Count running `cargo` and `rustc` processes via `/proc` on Linux."""
+    if not os.path.isdir("/proc"):
+        return None
+    cargo_cnt = 0
+    rustc_cnt = 0
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        comm_path = f"/proc/{entry}/comm"
+        try:
+            with open(comm_path, "r", encoding="utf-8", errors="ignore") as fh:
+                name = fh.read().strip()
+        except OSError:
+            continue
+        if name == "cargo":
+            cargo_cnt += 1
+        elif name == "rustc":
+            rustc_cnt += 1
+    return {"cargo": cargo_cnt, "rustc": rustc_cnt, "total": cargo_cnt + rustc_cnt}
+
+
+def sample_host_load():
+    load = {}
+    try:
+        load_1m, load_5m, load_15m = os.getloadavg()
+        load["load1"] = round(load_1m, 2)
+        load["load5"] = round(load_5m, 2)
+        load["load15"] = round(load_15m, 2)
+    except OSError:
+        load["load1"] = None
+        load["load5"] = None
+        load["load15"] = None
+    procs = count_cargo_rustc_procs()
+    load["cargo_rustc_procs"] = procs
+    load["contended"] = bool(procs and procs["total"] > 0)
+    return load
 
 
 def main():
@@ -45,7 +86,11 @@ def main():
         parser.error("no command given")
 
     runs = []
+    max_procs = 0
     for _ in range(args.runs):
+        before_procs = count_cargo_rustc_procs()
+        if before_procs:
+            max_procs = max(max_procs, before_procs["total"])
         start = time.monotonic()
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL)
@@ -60,6 +105,10 @@ def main():
 
     walls = sorted(r["wall_s"] for r in runs)
     rss = sorted(r["maxrss_kib"] for r in runs)
+    host_load = sample_host_load()
+    host_load["max_cargo_rustc_procs_observed"] = max_procs
+    if max_procs > 0:
+        host_load["contended"] = True
     print(json.dumps({
         "label": args.label,
         "cmd": cmd,
@@ -80,6 +129,7 @@ def main():
             "all": rss,
         },
         "exit_codes": [r["exit_code"] for r in runs],
+        "host_load": host_load,
         "rss_note": ("ru_maxrss of the direct child only; grandchildren "
                      "(mock server) excluded, symmetrically for both engines"),
     }, indent=2))

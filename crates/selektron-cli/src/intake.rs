@@ -7,10 +7,11 @@
 use std::fs;
 use std::path::Path;
 
-use selektron_core::{pin_from_definition, tool_digest, Manifest};
+use selektron_core::{pin_from_definition, redact_tool_name, tool_digest, Manifest};
 
 use crate::client::McpClient;
 use crate::errors::CliError;
+use crate::headers::RedactedHeader;
 use crate::transport::{connect, ServerSource};
 
 /// Read a file, mapping any failure to a config error (exit 4).
@@ -31,15 +32,23 @@ pub fn write_file(path: &Path, contents: &str, what: &str) -> Result<(), CliErro
 pub fn run(
     source: &ServerSource,
     policy_path: Option<&str>,
+    policy_sha256: Option<&str>,
     out_dir: &str,
     fail_on_change: bool,
+    headers: &[RedactedHeader],
 ) -> Result<u8, CliError> {
     if let Some(policy_path) = policy_path {
         let text = read_file(Path::new(policy_path), "policy")?;
         selektron_core::Policy::from_json(&text)
             .map_err(|e| CliError::config(format!("invalid policy {policy_path:?}: {e}")))?;
+        if let Some(expected) = policy_sha256 {
+            selektron_core::verify_policy_digest(&text, expected)
+                .map_err(|e| CliError::config(format!("policy {policy_path:?}: {e}")))?;
+        }
+    } else if policy_sha256.is_some() {
+        return Err(CliError::config("--policy-sha256 requires --policy"));
     }
-    let transport = connect(source, &[]).map_err(CliError::from_transport)?;
+    let transport = connect(source, headers).map_err(CliError::from_transport)?;
     let mut client = McpClient::new(transport);
     let _version = client.initialize()?;
     let mut tools = client.list_tools()?;
@@ -49,14 +58,20 @@ pub fn run(
 
     let mut pins = Vec::with_capacity(tools.len());
     for tool in &tools {
-        let digest = tool_digest(tool)
-            .map_err(|e| CliError::config(format!("digesting tool {:?}: {e}", tool.name)))?;
+        let digest = tool_digest(tool).map_err(|e| {
+            let safe_name = redact_tool_name(&tool.name);
+            CliError::config(format!("digesting tool {safe_name:?}: {e}"))
+        })?;
         pins.push(pin_from_definition(tool, &digest));
     }
+    pins.sort_by(|a, b| a.name.cmp(&b.name));
     let manifest = Manifest {
         manifest_version: selektron_core::MANIFEST_VERSION,
         tools: pins,
     };
+    manifest
+        .validate()
+        .map_err(|e| CliError::config(format!("generated manifest is invalid: {e}")))?;
     let text = serde_json::to_string_pretty(&manifest)
         .map_err(|e| CliError::config(format!("serializing manifest: {e}")))?;
     let out_path = Path::new(out_dir).join("manifest.json");

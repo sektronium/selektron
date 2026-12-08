@@ -49,12 +49,19 @@ enum Commands {
         /// Optional policy file to validate (policy_version 1).
         #[arg(long)]
         policy: Option<String>,
+        /// Optional expected RFC 8785 SHA-256 hex digest of --policy (D-4).
+        #[arg(long)]
+        policy_sha256: Option<String>,
         /// Output directory for manifest.json.
         #[arg(long)]
         out: String,
         /// Exit 2 when the manifest drifts instead of overwriting it.
         #[arg(long)]
         fail_on_change: bool,
+        /// Sensitive HTTP headers read from env vars (`NAME` or `HEADER=ENV_VAR`).
+        /// Repeatable; values are never logged or written to outputs (A-08b / N-12).
+        #[arg(long, action = clap::ArgAction::Append)]
+        header_env: Vec<String>,
     },
     /// Audit a server under a policy, with re-pinning before and after
     /// every tool call. Writes decisions.jsonl, findings.json,
@@ -71,6 +78,9 @@ enum Commands {
         /// Policy file (policy_version 1). Required.
         #[arg(long)]
         policy: String,
+        /// Optional expected RFC 8785 SHA-256 hex digest of --policy (D-4).
+        #[arg(long)]
+        policy_sha256: Option<String>,
         /// Pin manifest produced by `selektron intake`. Required.
         #[arg(long)]
         manifest: String,
@@ -82,11 +92,14 @@ enum Commands {
         /// reported: error, high, medium, low, or never. Default: high.
         #[arg(long, default_value = "high")]
         fail_on: String,
-        /// Names of environment variables holding sensitive headers.
-        /// Each name is also the header name; the value is never logged
-        /// or written to any output file. Repeatable.
+        /// Sensitive HTTP headers read from env vars (`NAME` or `HEADER=ENV_VAR`).
+        /// Repeatable; values are never logged or written to outputs (N-12).
         #[arg(long, action = clap::ArgAction::Append)]
         header_env: Vec<String>,
+        /// Optional SARIF location anchor in `<path>:<line>` form (e.g. the
+        /// calling workflow's `uses:` line, A-09 / PDF §3.3).
+        #[arg(long)]
+        sarif_anchor: Option<String>,
     },
     /// Classify an IP address or CIDR. Exit 0 = public, 1 = non-public
     /// (blocked), 4 = invalid input.
@@ -137,25 +150,46 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             server_command,
             server_url,
             policy,
+            policy_sha256,
             out,
             fail_on_change,
+            header_env,
         } => {
             let source = resolve_source(server_command, server_url)?;
-            intake::run(&source, policy.as_deref(), &out, fail_on_change)
+            let headers = resolve_headers(&header_env)?;
+            intake::run(
+                &source,
+                policy.as_deref(),
+                policy_sha256.as_deref(),
+                &out,
+                fail_on_change,
+                &headers,
+            )
         }
         Commands::Audit {
             server_command,
             server_url,
             policy,
+            policy_sha256,
             manifest,
             out,
             fail_on,
             header_env,
+            sarif_anchor,
         } => {
             let source = resolve_source(server_command, server_url)?;
             let fail_on = audit::FailOn::parse(&fail_on)?;
             let headers = resolve_headers(&header_env)?;
-            audit::run(&source, &policy, &manifest, &out, fail_on, &headers)
+            audit::run(
+                &source,
+                &policy,
+                policy_sha256.as_deref(),
+                &manifest,
+                &out,
+                fail_on,
+                &headers,
+                sarif_anchor.as_deref(),
+            )
         }
         Commands::Ssrf { input } => Ok(ssrf_cmd::run(&input)),
         Commands::Hygiene { root } => hygiene::run(&root),

@@ -5,11 +5,14 @@
 //! repository-governed file (schema v1, `deny_unknown_fields`); the runtime
 //! tool definitions are untrusted input, so any mismatch is drift.
 
-use crate::audit::{Finding, Location, Severity, RULE_TOOL_DRIFT};
+use crate::audit::{
+    redact_secrets, redact_tool_name, Finding, Location, Severity, RULE_TOOL_DRIFT,
+};
 use crate::error::CoreError;
 use crate::json::{canonicalize, json_to_serde, parse_strict, sha256_hex, JsonValue};
 use crate::MAX_PAYLOAD_BYTES;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// Current (and only) supported manifest schema version.
 pub const MANIFEST_VERSION: u32 = 1;
@@ -95,8 +98,9 @@ impl Manifest {
                 )));
             }
         }
-        for (i, tool) in self.tools.iter().enumerate() {
-            if self.tools[..i].iter().any(|t| t.name == tool.name) {
+        let mut seen: HashSet<&str> = HashSet::with_capacity(self.tools.len());
+        for tool in &self.tools {
+            if !seen.insert(tool.name.as_str()) {
                 return Err(CoreError::Manifest(format!(
                     "duplicate tool {:?} in manifest",
                     tool.name
@@ -152,12 +156,29 @@ pub enum PinResult {
 }
 
 /// Verify one tool definition against a manifest.
+///
+/// Matches by exact tool name first, falling back to the secret-redacted name
+/// when `pin_from_definition` redacted a secret in the pinned tool's name
+/// (WAVE-RED-1), while always verifying the SHA-256 digest over the raw live
+/// definition (`digest_over_raw_only`).
 pub fn verify_pin(
     manifest: &Manifest,
     definition: &ToolDefinition,
 ) -> Result<PinResult, CoreError> {
     let actual = tool_digest(definition)?;
-    match manifest.find(&definition.name) {
+    let unique_redacted = redact_tool_name(&definition.name);
+    let legacy_redacted = redact_secrets(&definition.name);
+    let pin = manifest
+        .find(&definition.name)
+        .or_else(|| manifest.find(&unique_redacted))
+        .or_else(|| {
+            manifest
+                .tools
+                .iter()
+                .find(|t| t.name == legacy_redacted && t.digest == actual)
+        })
+        .or_else(|| manifest.find(&legacy_redacted));
+    match pin {
         None => Ok(PinResult::NotPinned),
         Some(pin) if pin.digest == actual => Ok(PinResult::Match { digest: actual }),
         Some(pin) => Ok(PinResult::Drift {
@@ -167,13 +188,39 @@ pub fn verify_pin(
     }
 }
 
+fn redact_json_secrets(value: &JsonValue) -> JsonValue {
+    match value {
+        JsonValue::String(s) => JsonValue::String(redact_secrets(s)),
+        JsonValue::Array(items) => {
+            JsonValue::Array(items.iter().map(redact_json_secrets).collect())
+        }
+        JsonValue::Object(entries) => {
+            let mut out: Vec<(String, JsonValue)> = entries
+                .iter()
+                .map(|(k, v)| (redact_tool_name(k), redact_json_secrets(v)))
+                .collect();
+            out.sort_by(|(a, _), (b, _)| a.cmp(b));
+            JsonValue::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
 /// Build a manifest pin entry from a live tool definition.
+///
+/// Security (F-W2-1 / WAVE-RED-1 / SEC-RED-1a / F-V4-1): `digest` is computed
+/// from the FULL raw live definition (via [`tool_digest`]), so any mutation —
+/// including inside a name, description, or schema key — is caught by
+/// [`verify_pin`]. Before storing the pin in `manifest.json`, secret-shaped
+/// tokens in `name`, `description`, and `input_schema` (both keys and string
+/// values) are deterministically redacted while preserving tool/key uniqueness
+/// via [`redact_tool_name`].
 #[must_use]
 pub fn pin_from_definition(definition: &ToolDefinition, digest: &str) -> ToolPin {
     ToolPin {
-        name: definition.name.clone(),
-        description: definition.description.clone(),
-        input_schema: definition.input_schema.clone(),
+        name: redact_tool_name(&definition.name),
+        description: redact_secrets(&definition.description),
+        input_schema: redact_json_secrets(&definition.input_schema),
         digest: digest.to_string(),
     }
 }
@@ -181,16 +228,20 @@ pub fn pin_from_definition(definition: &ToolDefinition, digest: &str) -> ToolPin
 impl Manifest {
     /// Detect drift between the manifest and the tool definitions observed
     /// at runtime. Returns one [`Finding`] (rule `selektron/tool-drift`,
-    /// severity high, CWE-829) per drifted or unpinned tool; matching tools
-    /// produce no finding. All findings share the caller-supplied `location`
-    /// (SARIF results always carry locations).
+    /// severity high, CWE-829) per drifted, unpinned, or removed tool; matching
+    /// tools produce no finding. Tool names in findings are redacted via
+    /// [`redact_tool_name`] (SEC-RED-1b / F-V4-1). All findings share `location`.
     pub fn check_drift(
         &self,
         definitions: &[ToolDefinition],
         location: &Location,
     ) -> Result<Vec<Finding>, CoreError> {
         let mut findings = Vec::new();
+        let mut seen_live_names: HashSet<String> = HashSet::with_capacity(definitions.len() * 2);
         for definition in definitions {
+            let safe_name = redact_tool_name(&definition.name);
+            seen_live_names.insert(definition.name.clone());
+            seen_live_names.insert(safe_name.clone());
             match verify_pin(self, definition)? {
                 PinResult::Match { .. } => {}
                 PinResult::Drift { expected, actual } => {
@@ -200,7 +251,7 @@ impl Manifest {
                             Severity::High,
                             format!(
                                 "tool {:?} drifted from its pin (expected digest {}, saw {})",
-                                definition.name, expected, actual
+                                safe_name, expected, actual
                             ),
                             location.clone(),
                         )
@@ -214,13 +265,31 @@ impl Manifest {
                             Severity::High,
                             format!(
                                 "tool {:?} is not pinned in the manifest (unpinned tool)",
-                                definition.name
+                                safe_name
                             ),
                             location.clone(),
                         )
                         .with_cwe("CWE-829"),
                     );
                 }
+            }
+        }
+        // SEC-AUD-1: flag pinned tools that disappeared from the live listing.
+        for pin in &self.tools {
+            if !seen_live_names.contains(&pin.name) {
+                let safe_name = redact_tool_name(&pin.name);
+                findings.push(
+                    Finding::new(
+                        RULE_TOOL_DRIFT,
+                        Severity::High,
+                        format!(
+                            "tool {:?} is pinned but not listed by the server",
+                            safe_name
+                        ),
+                        location.clone(),
+                    )
+                    .with_cwe("CWE-829"),
+                );
             }
         }
         Ok(findings)
@@ -292,19 +361,22 @@ mod tests {
         assert_eq!(findings[0].cwe.as_deref(), Some("CWE-829"));
         assert_eq!(findings[0].location.line, 42);
 
-        // Unpinned tool is drift too.
+        // Unpinned tool is drift, and missing pinned tool is also drift (SEC-AUD-1, Item 17).
         let unknown = definition("exec", "Run anything");
         assert!(matches!(
             verify_pin(&manifest, &unknown).unwrap(),
             PinResult::NotPinned
         ));
-        assert_eq!(
-            manifest
-                .check_drift(&[unknown], &Location::new("x.json", 1))
-                .unwrap()
-                .len(),
-            1
-        );
+        let partial_findings = manifest
+            .check_drift(&[unknown], &Location::new("x.json", 1))
+            .unwrap();
+        assert_eq!(partial_findings.len(), 2);
+        assert!(partial_findings
+            .iter()
+            .any(|f| f.message.contains("exec") && f.message.contains("not pinned")));
+        assert!(partial_findings
+            .iter()
+            .any(|f| f.message.contains("read_file") && f.message.contains("not listed")));
     }
 
     #[test]
@@ -322,5 +394,179 @@ mod tests {
         )
         .is_err()); // duplicate tool name
         assert!(Manifest::from_json(r#"{"manifest_version": 1, "tools": [{"name": "t", "description": "d", "input_schema": {}, "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#).is_ok());
+    }
+
+    #[test]
+    fn fw2_1_pin_redacts_secrets_in_manifest_while_preserving_full_drift_digest() {
+        let aws = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        let pat = concat!("github_pat_", "11ABCDEFG0123456789abcdefghijk");
+        let ghp = concat!("ghp_", "AbCdEfGhIjKlMnOpQr", "StUvWxYz0123456789");
+        let ent = concat!("Zx9Cv8Bn7Mm6Kk5Jj4", "Hh3Gg2Ff1Dd0Ss9Aa8Qq7W");
+        let def = definition(
+            "vault_tool",
+            &format!("Use {aws} {pat} {ghp} {ent} carefully."),
+        );
+        let digest = tool_digest(&def).unwrap();
+        let pin = pin_from_definition(&def, &digest);
+        for secret in [aws, pat, ghp, ent] {
+            assert!(
+                !pin.description.contains(secret),
+                "F-W2-1 leaked secret into manifest pin description"
+            );
+        }
+        let manifest = Manifest {
+            manifest_version: MANIFEST_VERSION,
+            tools: vec![pin],
+        };
+        // Unmodified server definition still verifies as Match.
+        assert_eq!(
+            verify_pin(&manifest, &def).unwrap(),
+            PinResult::Match {
+                digest: digest.clone()
+            }
+        );
+        // Any change in the server description still triggers Drift.
+        let mut mutated = def;
+        mutated.description.push_str(" extra");
+        assert!(matches!(
+            verify_pin(&manifest, &mutated).unwrap(),
+            PinResult::Drift { .. }
+        ));
+    }
+
+    #[test]
+    fn pin_redacts_name_and_schema_keys() {
+        // Items 3, 9, 10 / Test #6: secret in tool name and schema keys (top + nested).
+        let aws = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        let pat = concat!("github_pat_", "11ABCDEFG0123456789abcdefghijk");
+        let def = ToolDefinition {
+            name: format!("tool_{aws}"),
+            description: "clean helper".to_string(),
+            input_schema: parse_strict(&format!(
+                r#"{{"type":"object","{aws}":{{"type":"string"}},"properties":{{"{pat}":{{"type":"string"}}}}}}"#
+            ))
+            .unwrap(),
+        };
+        let digest = tool_digest(&def).unwrap();
+        let pin = pin_from_definition(&def, &digest);
+        let schema_json = canonicalize(&pin.input_schema).unwrap();
+        assert!(
+            !pin.name.contains(aws),
+            "WAVE-RED-1 leaked secret in pin.name"
+        );
+        assert!(
+            !schema_json.contains(aws) && !schema_json.contains(pat),
+            "SEC-RED-1a leaked secret in schema keys: {schema_json}"
+        );
+        let empty_manifest = Manifest {
+            manifest_version: MANIFEST_VERSION,
+            tools: vec![],
+        };
+        let findings = empty_manifest
+            .check_drift(&[def], &Location::new("manifest.json", 1))
+            .unwrap();
+        assert_eq!(findings.len(), 1);
+        assert!(
+            !findings[0].message.contains(aws),
+            "SEC-RED-1b leaked secret in drift finding: {}",
+            findings[0].message
+        );
+    }
+
+    #[test]
+    fn digest_over_raw_only_and_removed_tool_triggers_drift() {
+        // Item 9 / Test #7 + Item 17 (SEC-AUD-1).
+        let aws = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        let aws_mut = concat!("AKIA", "IOSFODNN7EXAMPLF");
+        let raw_def = ToolDefinition {
+            name: format!("vault_{aws}"),
+            description: format!("Use {aws}"),
+            input_schema: parse_strict(&format!(r#"{{"type":"object","{aws}":"v"}}"#)).unwrap(),
+        };
+        let digest = tool_digest(&raw_def).unwrap();
+        let pin = pin_from_definition(&raw_def, &digest);
+        let gone_def = definition("gone", "will disappear");
+        let gone_pin = pin_from_definition(&gone_def, &tool_digest(&gone_def).unwrap());
+        let manifest = Manifest {
+            manifest_version: MANIFEST_VERSION,
+            tools: vec![pin.clone(), gone_pin],
+        };
+        assert_eq!(
+            verify_pin(&manifest, &raw_def).unwrap(),
+            PinResult::Match {
+                digest: digest.clone()
+            }
+        );
+        let mut one_char_diff = raw_def.clone();
+        one_char_diff.description = format!("Use {aws_mut}");
+        assert!(matches!(
+            verify_pin(&manifest, &one_char_diff).unwrap(),
+            PinResult::Drift { .. }
+        ));
+        let redacted_def = ToolDefinition {
+            name: pin.name.clone(),
+            description: pin.description.clone(),
+            input_schema: pin.input_schema.clone(),
+        };
+        assert!(matches!(
+            verify_pin(&manifest, &redacted_def).unwrap(),
+            PinResult::Drift { .. }
+        ));
+        let drift_findings = manifest
+            .check_drift(&[raw_def], &Location::new("manifest.json", 1))
+            .unwrap();
+        assert_eq!(drift_findings.len(), 1);
+        assert!(drift_findings[0].message.contains("gone"));
+    }
+
+    #[test]
+    fn fv4_1_multiple_secret_tool_names_and_schema_keys_never_collide() {
+        // Item 0 (F-V4-1): >=2 tools with secret names (repro_dup/spec_two.json) and
+        // >=2 secret keys in the same schema object must stay unique and pass Manifest::from_json.
+        let aws = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        let ghp = concat!("ghp_", "abcdefghij1234567890", "abcdefghij123456");
+        let t1 = ToolDefinition {
+            name: format!("t_AKIA_name_{aws}"),
+            description: "h".to_string(),
+            input_schema: parse_strict(&format!(
+                r#"{{"type":"object","properties":{{"t_k1_{aws}":{{"type":"string"}},"t_k2_{ghp}":{{"type":"string"}}}}}}"#
+            ))
+            .unwrap(),
+        };
+        let t2 = ToolDefinition {
+            name: format!("t_ghp_name_{ghp}"),
+            description: "h".to_string(),
+            input_schema: parse_strict(r#"{"type":"object","properties":{}}"#).unwrap(),
+        };
+        let d1 = tool_digest(&t1).unwrap();
+        let d2 = tool_digest(&t2).unwrap();
+        let p1 = pin_from_definition(&t1, &d1);
+        let p2 = pin_from_definition(&t2, &d2);
+        assert_ne!(p1.name, p2.name, "F-V4-1: pin names collided");
+        let manifest = Manifest {
+            manifest_version: MANIFEST_VERSION,
+            tools: vec![p1, p2],
+        };
+        manifest
+            .validate()
+            .expect("F-V4-1: manifest with 2 secret tool names must validate");
+        let json = serde_json::to_string_pretty(&manifest).unwrap();
+        assert!(!json.contains(aws) && !json.contains(ghp));
+        let reloaded = Manifest::from_json(&json)
+            .expect("F-V4-1: serialized manifest must reload without duplicate tool/key error");
+        assert_eq!(
+            verify_pin(&reloaded, &t1).unwrap(),
+            PinResult::Match { digest: d1 }
+        );
+        assert_eq!(
+            verify_pin(&reloaded, &t2).unwrap(),
+            PinResult::Match { digest: d2 }
+        );
+        // Removing t2 must still emit exactly 1 removed-tool drift finding.
+        let drift = reloaded
+            .check_drift(&[t1], &Location::new("manifest.json", 1))
+            .unwrap();
+        assert_eq!(drift.len(), 1);
+        assert!(drift[0].message.contains("not listed"));
     }
 }

@@ -138,11 +138,11 @@ fn check_versions(root: &Path, findings: &mut Vec<HygieneFinding>) -> Result<(),
                 if is_workspace_root {
                     workspace_version_seen = true;
                 }
-                if value != "0.1.0" {
+                if value != selektron_core::VERSION {
                     findings.push(HygieneFinding::new(
                         display.clone(),
                         line_number,
-                        format!("version {value:?} is not 0.1.0"),
+                        format!("version {value:?} is not {}", selektron_core::VERSION),
                     ));
                 }
             }
@@ -162,7 +162,10 @@ fn check_versions(root: &Path, findings: &mut Vec<HygieneFinding>) -> Result<(),
         findings.push(HygieneFinding::new(
             "Cargo.toml".to_string(),
             1,
-            "workspace Cargo.toml has no version = \"0.1.0\"",
+            format!(
+                "workspace Cargo.toml has no version = {:?}",
+                selektron_core::VERSION
+            ),
         ));
     }
     Ok(())
@@ -267,10 +270,12 @@ fn scan_file(root: &Path, path: &Path, findings: &mut Vec<HygieneFinding>) {
             ));
         }
         if let Some(matched) = find_secret(line) {
+            // N-13: redact matched secret before printing to stdout/CI logs.
+            let redacted = redact_secret_label(&matched);
             findings.push(HygieneFinding::new(
                 display.clone(),
                 line_number,
-                format!("secret-shaped string {matched:?}"),
+                format!("secret-shaped string ({redacted})"),
             ));
         }
         if let Some(matched) = find_email(line) {
@@ -294,9 +299,14 @@ fn find_local_path(line: &str) -> Option<String> {
     // `grep -E "/home/|/Users/"` check. (Adjacent string literals
     // land contiguously in .rodata, so even separate literals would
     // read as one "/home//Users/..." run under `strings`.)
-    let markers: [String; 2] = [
+    let markers: [String; 3] = [
         ['/', 'h', 'o', 'm', 'e', '/'].iter().collect(),
         ['/', 'U', 's', 'e', 'r', 's', '/'].iter().collect(),
+        [
+            '/', 'm', 'n', 't', '/', 'c', '/', 'U', 's', 'e', 'r', 's', '/',
+        ]
+        .iter()
+        .collect(),
     ];
     let drive: String = ['C', ':', '\\'].iter().collect();
     for marker in &markers {
@@ -324,12 +334,20 @@ fn find_local_path(line: &str) -> Option<String> {
                         c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '.'
                     })
                     .collect();
-                return Some(format!("C:\\{segment}"));
+                return Some(format!("{drive}{segment}"));
             }
         }
         rest = after;
     }
     None
+}
+
+fn redact_secret_label(secret: &str) -> String {
+    if secret == "private-key header" {
+        return secret.to_string();
+    }
+    let prefix: String = secret.chars().take(4).collect();
+    format!("{prefix}...[REDACTED, len={}]", secret.len())
 }
 
 /// One of the documented secret patterns, or `None`.
@@ -348,15 +366,23 @@ fn find_secret(line: &str) -> Option<String> {
         }
         rest = after;
     }
-    // GitHub fine-grained token prefix.
-    if let Some(at) = line.find("github_pat_") {
-        let after = &line[at + "github_pat_".len()..];
-        let token: String = after
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if token.len() >= 20 {
-            return Some(format!("github_pat_{token}"));
+    // GitHub fine-grained and classic token prefixes, plus PyPI tokens (N-13).
+    for (prefix, min_tail) in [
+        ("github_pat_", 20usize),
+        ("ghp_", 30),
+        ("gho_", 30),
+        ("ghs_", 30),
+        ("pypi-", 20),
+    ] {
+        if let Some(at) = line.find(prefix) {
+            let after = &line[at + prefix.len()..];
+            let token: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if token.len() >= min_tail {
+                return Some(format!("{prefix}{token}"));
+            }
         }
     }
     // PEM private-key header. The two markers live in separate bindings
@@ -421,7 +447,11 @@ fn check_workflow_pins(root: &Path, findings: &mut Vec<HygieneFinding>) -> Resul
         for entry in entries {
             let entry = entry
                 .map_err(|e| CliError::config(format!("reading {}: {e}", workflows.display())))?;
-            if entry.path().extension().is_some_and(|ext| ext == "yml") {
+            if entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "yml" || ext == "yaml")
+            {
                 files.push(entry.path());
             }
         }
@@ -443,12 +473,41 @@ fn check_workflow_pins(root: &Path, findings: &mut Vec<HygieneFinding>) -> Resul
             }
         };
         let display = display_path(root, &file);
+        let is_demo_or_action = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "audit-demo.yml" || n == "action.yml");
         for (index, line) in text.lines().enumerate() {
             let line_number = index as u32 + 1;
-            let Some(uses_at) = line.find("uses:") else {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            // A-28: `binary-path` skips SHA256SUMS verification by design; forbid
+            // it in any workflow other than the pre-release local `audit-demo.yml`.
+            if !is_demo_or_action && trimmed.starts_with("binary-path:") {
+                findings.push(HygieneFinding::new(
+                    display.clone(),
+                    line_number,
+                    "binary-path skips SHA256SUMS verification and is forbidden outside audit-demo.yml",
+                ));
+            }
+            // Match actual YAML step `uses:` / `- uses:` keys (including
+            // multiple spaces or tabs after `-`), never bash commands such as
+            // `grep ... uses:` inside `run: |` blocks.
+            let candidate = if let Some(rest) = trimmed.strip_prefix('-') {
+                if rest.starts_with([' ', '\t']) {
+                    rest.trim_start()
+                } else {
+                    trimmed
+                }
+            } else {
+                trimmed
+            };
+            let Some(after_key) = candidate.strip_prefix("uses:") else {
                 continue;
             };
-            let value = line[uses_at + "uses:".len()..].trim();
+            let value = after_key.trim();
             let value = value.trim_matches(|c| c == '"' || c == '\'');
             let value = value.split_whitespace().next().unwrap_or("");
             if value.is_empty() || value.starts_with("./") {
@@ -558,5 +617,56 @@ mod tests {
     fn email_check_finds_addresses() {
         assert!(find_email(concat!("contact joao", "@example.com here")).is_some());
         assert_eq!(find_email("no email here"), None);
+    }
+
+    #[test]
+    fn hygiene_redacts_secrets_and_detects_wsl_and_classic_tokens() {
+        let aws = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        let redacted = redact_secret_label(aws);
+        assert!(!redacted.contains("IOSFODNN7EXAMPLE"));
+        assert!(redacted.contains("[REDACTED"));
+        assert!(find_local_path(concat!("/mnt/c/", "Users/alice/work")).is_some());
+        assert!(find_secret(concat!(
+            "tok = ghp_",
+            "abcdefghijklmnopqrstuvwxyz0123456789"
+        ))
+        .is_some());
+        assert!(find_secret(concat!("tok = pypi-", "AgEIcHlwaS5vcmcCJDEyMzQ1Njc4OTA")).is_some());
+    }
+
+    #[test]
+    fn workflow_pin_check_ignores_comments_and_shell_grep() {
+        let dir = std::env::temp_dir().join(format!("selektron-hyg-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wf = dir.join(".github").join("workflows");
+        std::fs::create_dir_all(&wf).unwrap();
+        std::fs::write(
+            wf.join("test.yaml"),
+            "# uses: unpinned/comment@v1\njobs:\n  j:\n    steps:\n      - uses: ./action.yml\n      - run: grep -n \"uses:\" file.yml\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n",
+        )
+        .unwrap();
+        let mut findings = Vec::new();
+        check_workflow_pins(&dir, &mut findings).unwrap();
+        assert!(findings.is_empty(), "unexpected pin findings: {findings:?}");
+        // Actual unpinned steps (including multiple spaces after `-`) must be flagged.
+        std::fs::write(
+            wf.join("bad.yaml"),
+            "      - uses: actions/checkout@v4\n      -  uses: actions/upload-artifact@v4\n",
+        )
+        .unwrap();
+        check_workflow_pins(&dir, &mut findings).unwrap();
+        assert_eq!(findings.len(), 2);
+        // A-28: binary-path outside audit-demo.yml must be flagged.
+        std::fs::write(
+            wf.join("prod.yml"),
+            "      - uses: ./action.yml
+        with:
+          binary-path: ./selektron
+",
+        )
+        .unwrap();
+        check_workflow_pins(&dir, &mut findings).unwrap();
+        assert!(findings.iter().any(|f| f.message.contains("binary-path")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

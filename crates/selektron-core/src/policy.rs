@@ -33,9 +33,10 @@
 //! evaluation — it is monotone for every policy: composing can only turn
 //! ALLOW into DENY, never the reverse.
 
+use crate::audit::redact_tool_name;
 use crate::error::CoreError;
 use crate::json::{parse_strict, JsonValue};
-use crate::manifest::{tool_digest, Manifest, ToolDefinition};
+use crate::manifest::{tool_digest, verify_pin, Manifest, PinResult, ToolDefinition};
 use crate::MAX_PAYLOAD_BYTES;
 use regex::Regex;
 use selektron_ssrf::{classify, parse_ip_lenient};
@@ -54,13 +55,152 @@ pub const DEFAULT_RESERVED_KEYS: &[&str] = &["_selektron_approval"];
 /// negated class of (whitespace ∪ non-whitespace) is empty.
 pub const NEVER_MATCH_PATTERN: &str = "[^\\s\\S]";
 
-/// Last path segment that marks a string field as a filesystem path
-/// (path confinement in stage 4 applies to these fields at any depth).
-pub const PATH_FIELD_NAMES: &[&str] = &["path"];
+/// Canonical lowercase field names marking a filesystem path (matched
+/// case-insensitively together with `*path`/`*paths` suffixes, Items 5 & 14).
+pub const PATH_FIELD_NAMES: &[&str] = &[
+    "path",
+    "paths",
+    "file_path",
+    "filepath",
+    "file_paths",
+    "filepaths",
+    "file",
+    "files",
+    "filename",
+    "file_name",
+    "dir",
+    "directory",
+    "folder",
+    "root",
+    "src",
+    "source_path",
+    "sourcepath",
+    "target",
+    "target_path",
+    "targetpath",
+    "output",
+    "output_path",
+    "outputpath",
+    "input",
+    "input_path",
+    "inputpath",
+    "dest",
+    "destination",
+    "source",
+    "location",
+    "url_path",
+    "path_url",
+];
 
-/// Last path segments that mark a string field as a URL/host (SSRF check in
-/// stage 4 applies to these fields at any depth).
-pub const URL_FIELD_NAMES: &[&str] = &["url", "host", "hostname", "endpoint", "uri"];
+/// Canonical lowercase field names marking a URL/host (matched
+/// case-insensitively together with `*url`/`*uri`/`*endpoint`/`*host` suffixes,
+/// Items 5 & 14).
+pub const URL_FIELD_NAMES: &[&str] = &[
+    "url",
+    "urls",
+    "host",
+    "hosts",
+    "hostname",
+    "hostnames",
+    "endpoint",
+    "endpoints",
+    "uri",
+    "uris",
+    "target_url",
+    "targeturl",
+    "href",
+    "link",
+    "links",
+    "base_url",
+    "baseurl",
+    "callback_url",
+    "callbackurl",
+    "redirect_uri",
+    "redirecturi",
+    "redirect_url",
+    "redirecturl",
+    "dest",
+    "destination",
+    "address",
+    "server",
+    "server_url",
+    "serverurl",
+    "request_url",
+    "requesturl",
+    "download_url",
+    "downloadurl",
+    "webhook",
+    "webhook_url",
+    "endpoint_url",
+    "endpointurl",
+    "api_url",
+    "apiurl",
+    "source",
+    "location",
+    "remote",
+    "remote_url",
+    "remoteurl",
+    "url_path",
+    "urlpath",
+    "path_url",
+    "pathurl",
+    "uri_string",
+    "uristring",
+];
+
+fn normalize_field_key(key: &str) -> &str {
+    key.trim_matches(|c: char| c.is_whitespace() || is_forbidden_format_char(c))
+}
+
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    let sb = s.as_bytes();
+    let xb = suffix.as_bytes();
+    sb.len() >= xb.len() && sb[sb.len() - xb.len()..].eq_ignore_ascii_case(xb)
+}
+
+fn is_path_field_name(key: &str) -> bool {
+    let trimmed = normalize_field_key(key);
+    if trimmed.eq_ignore_ascii_case("targets") {
+        return false;
+    }
+    PATH_FIELD_NAMES
+        .iter()
+        .any(|name| trimmed.eq_ignore_ascii_case(name))
+        || ends_with_ignore_ascii_case(trimmed, "path")
+        || ends_with_ignore_ascii_case(trimmed, "paths")
+}
+
+fn is_url_field_name(key: &str) -> bool {
+    let trimmed = normalize_field_key(key);
+    URL_FIELD_NAMES
+        .iter()
+        .any(|name| trimmed.eq_ignore_ascii_case(name))
+        || ends_with_ignore_ascii_case(trimmed, "url")
+        || ends_with_ignore_ascii_case(trimmed, "urls")
+        || ends_with_ignore_ascii_case(trimmed, "uri")
+        || ends_with_ignore_ascii_case(trimmed, "uris")
+        || ends_with_ignore_ascii_case(trimmed, "endpoint")
+        || ends_with_ignore_ascii_case(trimmed, "host")
+        || ends_with_ignore_ascii_case(trimmed, "hostname")
+}
+
+fn looks_like_url_or_host(s: &str) -> bool {
+    if s.contains("://") {
+        return true;
+    }
+    match s.find('/') {
+        None => !s.is_empty(),
+        Some(slash) => s[..slash].contains(':'),
+    }
+}
+
+fn looks_like_path_value(s: &str) -> bool {
+    s.starts_with('/') || s.starts_with('\\') || path_traversal_reason(s).is_some()
+}
+
+/// Maximum allowed array index in a deep selector (prevents OOM allocation
+/// when probing or traversing selectors such as `items[999999999].n`, N-06).
+pub const MAX_SELECTOR_INDEX: usize = 1024;
 
 // ---------------------------------------------------------------------------
 // Policy schema v1.
@@ -144,6 +284,11 @@ pub struct ToolRule {
     /// resolved offline and are left to the transport layer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_urls_for_ssrf: Option<bool>,
+    /// When `true`, paths confined by `path_prefixes` are also resolved via
+    /// filesystem canonicalization and verified with `Path::starts_with`
+    /// against each canonicalized root, blocking symlink escapes (D-5 / PDF §3.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonicalize_paths: Option<bool>,
 }
 
 /// A policy document (schema v1, `deny_unknown_fields`).
@@ -225,7 +370,11 @@ fn parse_segment(segment: &str) -> Option<(String, Vec<usize>)> {
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        indices.push(digits.parse::<usize>().ok()?);
+        let idx = digits.parse::<usize>().ok()?;
+        if idx > MAX_SELECTOR_INDEX {
+            return None;
+        }
+        indices.push(idx);
         rest = &rest[close + 1..];
     }
     if name.is_empty() && indices.is_empty() {
@@ -411,6 +560,9 @@ impl Policy {
                 }
                 if rule.check_urls_for_ssrf == Some(false) {
                     rule.check_urls_for_ssrf = None;
+                }
+                if rule.canonicalize_paths == Some(false) {
+                    rule.canonicalize_paths = None;
                 }
                 if let Some(prefixes) = &mut rule.path_prefixes {
                     *prefixes = normalize_prefix_list(std::mem::take(prefixes));
@@ -637,12 +789,20 @@ fn merge_rules(a: &ToolRule, b: &ToolRule) -> ToolRule {
         (false, false) => None,
         _ => Some(true),
     };
+    let canonicalize_paths = match (
+        a.canonicalize_paths.unwrap_or(false),
+        b.canonicalize_paths.unwrap_or(false),
+    ) {
+        (false, false) => None,
+        _ => Some(true),
+    };
     ToolRule {
         path_prefixes,
         forbid_dotdot,
         string_patterns,
         numeric_bounds,
         check_urls_for_ssrf,
+        canonicalize_paths,
     }
 }
 
@@ -823,9 +983,10 @@ impl CompiledPolicy {
         // Stage 2: tool allowlist/denylist (denylist wins).
         if let Some(deny) = &self.policy.deny_tools {
             if deny.iter().any(|t| t == input.tool_name) {
+                let safe_name = redact_tool_name(input.tool_name);
                 return self.deny(
                     DenyKind::ToolDenied,
-                    format!("tool {:?} is on the denylist", input.tool_name),
+                    format!("tool {:?} is on the denylist", safe_name),
                     2,
                     None,
                 );
@@ -833,9 +994,10 @@ impl CompiledPolicy {
         }
         if let Some(allow) = &self.policy.allow_tools {
             if !allow.iter().any(|t| t == input.tool_name) {
+                let safe_name = redact_tool_name(input.tool_name);
                 return self.deny(
                     DenyKind::ToolNotAllowed,
-                    format!("tool {:?} is not on the allowlist", input.tool_name),
+                    format!("tool {:?} is not on the allowlist", safe_name),
                     2,
                     None,
                 );
@@ -843,38 +1005,51 @@ impl CompiledPolicy {
         }
 
         // Stage 3: pin integrity (only when definition + manifest supplied).
+        // Delegates directly to `manifest::verify_pin` so stage 3 and CLI drift
+        // checks share one single source of truth (F-V4-1).
         let mut digest: Option<String> = None;
         if let (Some(definition), Some(manifest)) = (input.tool_definition, input.manifest) {
-            match tool_digest(definition) {
-                Ok(computed) => {
-                    digest = Some(computed.clone());
-                    match manifest.find(&definition.name) {
-                        None => {
-                            return self.deny(
-                                DenyKind::ToolNotPinned,
-                                format!("tool {:?} has no pin in the manifest", definition.name),
-                                3,
-                                digest,
-                            );
-                        }
-                        Some(pin) if pin.digest != computed => {
-                            return self.deny(
-                                DenyKind::PinDrift,
-                                format!(
-                                    "tool {:?} drifted from its pin (expected {}, saw {})",
-                                    definition.name, pin.digest, computed
-                                ),
-                                3,
-                                digest,
-                            );
-                        }
-                        Some(_) => {}
-                    }
+            let safe_def_name = redact_tool_name(&definition.name);
+            let safe_call_name = redact_tool_name(input.tool_name);
+            if definition.name != input.tool_name {
+                return self.deny(
+                    DenyKind::ToolNotPinned,
+                    format!(
+                        "tool definition name {:?} does not match called tool {:?}",
+                        safe_def_name, safe_call_name
+                    ),
+                    3,
+                    None,
+                );
+            }
+            match verify_pin(manifest, definition) {
+                Ok(PinResult::Match { digest: computed }) => {
+                    digest = Some(computed);
+                }
+                Ok(PinResult::NotPinned) => {
+                    let computed = tool_digest(definition).ok();
+                    return self.deny(
+                        DenyKind::ToolNotPinned,
+                        format!("tool {:?} has no pin in the manifest", safe_def_name),
+                        3,
+                        computed,
+                    );
+                }
+                Ok(PinResult::Drift { expected, actual }) => {
+                    return self.deny(
+                        DenyKind::PinDrift,
+                        format!(
+                            "tool {:?} drifted from its pin (expected {}, saw {})",
+                            safe_def_name, expected, actual
+                        ),
+                        3,
+                        Some(actual),
+                    );
                 }
                 Err(err) => {
                     return self.deny(
                         DenyKind::ConfigError,
-                        format!("pin digest failed for tool {:?}: {err}", definition.name),
+                        format!("pin digest failed for tool {:?}: {err}", safe_def_name),
                         3,
                         None,
                     );
@@ -961,65 +1136,278 @@ impl CompiledPolicy {
         input: &EvaluationInput<'_>,
         digest: &Option<String>,
     ) -> Option<Decision> {
-        let mut leaves: Vec<(String, &JsonValue)> = Vec::new();
-        collect_leaves(input.args, String::new(), &mut leaves);
-        for (selector, value) in &leaves {
-            let field = last_segment_name(selector);
-            if PATH_FIELD_NAMES.contains(&field) {
-                match value {
-                    JsonValue::String(path) => {
-                        if rule.forbid_dotdot.unwrap_or(false) {
-                            if let Some(reason) = path_traversal_reason(path) {
-                                return Some(self.deny(
-                                    DenyKind::PathTraversal,
-                                    format!("field {selector} ({path:?}): {reason}"),
-                                    4,
-                                    digest.clone(),
-                                ));
-                            }
-                        }
-                        if let Some(prefixes) = &rule.path_prefixes {
-                            if !prefixes.iter().any(|p| path_has_prefix(path, p)) {
-                                return Some(self.deny(
-                                    DenyKind::PathPrefix,
-                                    format!(
-                                        "field {selector} ({path:?}) is outside the allowed prefixes {prefixes:?}"
-                                    ),
-                                    4,
-                                    digest.clone(),
-                                ));
-                            }
-                        }
-                    }
-                    _ => {
-                        return Some(self.deny(
-                            DenyKind::InvalidType,
-                            format!("field {selector} must be a string path"),
-                            4,
-                            digest.clone(),
-                        ));
-                    }
-                }
-            }
-            if rule.check_urls_for_ssrf.unwrap_or(false) && URL_FIELD_NAMES.contains(&field) {
-                match value {
-                    JsonValue::String(url) => {
-                        if let Some(decision) = self.check_url_ssrf(url, selector, digest) {
+        self.check_stage4_value(rule, input.args, "", digest)
+    }
+
+    fn check_stage4_value(
+        &self,
+        rule: &ToolRule,
+        value: &JsonValue,
+        prefix: &str,
+        digest: &Option<String>,
+    ) -> Option<Decision> {
+        match value {
+            JsonValue::Object(entries) => {
+                let has_path_rule =
+                    rule.forbid_dotdot.unwrap_or(false) || rule.path_prefixes.is_some();
+                let has_ssrf_rule = rule.check_urls_for_ssrf.unwrap_or(false);
+                for (key, val) in entries {
+                    let trimmed = normalize_field_key(key);
+                    let path_key = is_path_field_name(trimmed);
+                    let url_key = is_url_field_name(trimmed);
+                    let exact_path = trimmed.eq_ignore_ascii_case("path");
+                    let selector = if prefix.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{prefix}.{key}")
+                    };
+                    let mut checked_leaf = false;
+                    if (has_path_rule && path_key) || exact_path {
+                        checked_leaf = true;
+                        if let Some(decision) = self.check_path_field(rule, &selector, val, digest)
+                        {
                             return Some(decision);
                         }
                     }
-                    _ => {
-                        return Some(self.deny(
-                            DenyKind::InvalidType,
-                            format!("field {selector} must be a string URL/host"),
-                            4,
-                            digest.clone(),
-                        ));
+                    if has_ssrf_rule && url_key {
+                        checked_leaf = true;
+                        if let Some(decision) = self.check_url_field(&selector, val, digest) {
+                            return Some(decision);
+                        }
                     }
+                    // Item 3 (F-V4-2): cross-class stage-4 validation preserving
+                    // Policy::compose monotonicity (each check depends only on its
+                    // own rule flag).
+                    if has_path_rule && !path_key && !exact_path && url_key {
+                        if let Some(decision) =
+                            self.check_cross_class_path(rule, &selector, val, digest)
+                        {
+                            return Some(decision);
+                        }
+                    }
+                    if has_ssrf_rule && !url_key && path_key {
+                        if let Some(decision) = self.check_cross_class_url(&selector, val, digest) {
+                            return Some(decision);
+                        }
+                    }
+                    if !checked_leaf {
+                        if let Some(decision) =
+                            self.check_stage4_value(rule, val, &selector, digest)
+                        {
+                            return Some(decision);
+                        }
+                    }
+                }
+                None
+            }
+            JsonValue::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    let selector = format!("{prefix}[{index}]");
+                    if let Some(decision) = self.check_stage4_value(rule, item, &selector, digest) {
+                        return Some(decision);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn check_cross_class_path(
+        &self,
+        rule: &ToolRule,
+        selector: &str,
+        value: &JsonValue,
+        digest: &Option<String>,
+    ) -> Option<Decision> {
+        match value {
+            JsonValue::String(s) if looks_like_path_value(s) => {
+                self.check_path_str(rule, selector, s, digest)
+            }
+            JsonValue::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    let elem_sel = format!("{selector}[{index}]");
+                    if let Some(decision) =
+                        self.check_cross_class_path(rule, &elem_sel, item, digest)
+                    {
+                        return Some(decision);
+                    }
+                }
+                None
+            }
+            JsonValue::Object(entries) => {
+                for (k, v) in entries {
+                    let child_sel = format!("{selector}.{k}");
+                    if let Some(decision) = self.check_cross_class_path(rule, &child_sel, v, digest)
+                    {
+                        return Some(decision);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn check_cross_class_url(
+        &self,
+        selector: &str,
+        value: &JsonValue,
+        digest: &Option<String>,
+    ) -> Option<Decision> {
+        match value {
+            JsonValue::String(s) if looks_like_url_or_host(s) => {
+                self.check_url_ssrf(s, selector, digest)
+            }
+            JsonValue::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    let elem_sel = format!("{selector}[{index}]");
+                    if let Some(decision) = self.check_cross_class_url(&elem_sel, item, digest) {
+                        return Some(decision);
+                    }
+                }
+                None
+            }
+            JsonValue::Object(entries) => {
+                for (k, v) in entries {
+                    let child_sel = format!("{selector}.{k}");
+                    if let Some(decision) = self.check_cross_class_url(&child_sel, v, digest) {
+                        return Some(decision);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Check a `path` field value (string, or non-empty array of strings).
+    /// Objects, empty arrays, arrays of objects and non-string scalars are
+    /// denied fail-closed with `DenyKind::InvalidType` (F2).
+    fn check_path_field(
+        &self,
+        rule: &ToolRule,
+        selector: &str,
+        value: &JsonValue,
+        digest: &Option<String>,
+    ) -> Option<Decision> {
+        match value {
+            JsonValue::String(path) => self.check_path_str(rule, selector, path, digest),
+            JsonValue::Array(items) if !items.is_empty() => {
+                for (index, item) in items.iter().enumerate() {
+                    let elem_sel = format!("{selector}[{index}]");
+                    match item {
+                        JsonValue::String(path) => {
+                            if let Some(decision) =
+                                self.check_path_str(rule, &elem_sel, path, digest)
+                            {
+                                return Some(decision);
+                            }
+                        }
+                        _ => {
+                            return Some(self.deny(
+                                DenyKind::InvalidType,
+                                format!("field {elem_sel} must be a string path"),
+                                4,
+                                digest.clone(),
+                            ));
+                        }
+                    }
+                }
+                None
+            }
+            _ => Some(self.deny(
+                DenyKind::InvalidType,
+                format!("field {selector} must be a string path"),
+                4,
+                digest.clone(),
+            )),
+        }
+    }
+
+    fn check_path_str(
+        &self,
+        rule: &ToolRule,
+        selector: &str,
+        path: &str,
+        digest: &Option<String>,
+    ) -> Option<Decision> {
+        // A-02 / PDF §3.1: traversal protection is unconditional whenever
+        // `path_prefixes` is configured, as well as when `forbid_dotdot` is true.
+        if rule.forbid_dotdot.unwrap_or(false) || rule.path_prefixes.is_some() {
+            if let Some(reason) = path_traversal_reason(path) {
+                return Some(self.deny(
+                    DenyKind::PathTraversal,
+                    format!("field {selector} ({path:?}): {reason}"),
+                    4,
+                    digest.clone(),
+                ));
+            }
+        }
+        if let Some(prefixes) = &rule.path_prefixes {
+            if !prefixes.iter().any(|p| path_has_prefix(path, p)) {
+                return Some(self.deny(
+                    DenyKind::PathPrefix,
+                    format!(
+                        "field {selector} ({path:?}) is outside the allowed prefixes {prefixes:?}"
+                    ),
+                    4,
+                    digest.clone(),
+                ));
+            }
+            if rule.canonicalize_paths.unwrap_or(false) {
+                if let Err(reason) = verify_canonical_confinement(path, prefixes) {
+                    return Some(self.deny(
+                        DenyKind::PathTraversal,
+                        format!("field {selector} ({path:?}): {reason}"),
+                        4,
+                        digest.clone(),
+                    ));
                 }
             }
         }
         None
+    }
+
+    /// Check a URL/host field value (string, or non-empty array of strings).
+    /// Objects, empty arrays, arrays of objects and non-string scalars are
+    /// denied fail-closed with `DenyKind::InvalidType` (F2).
+    fn check_url_field(
+        &self,
+        selector: &str,
+        value: &JsonValue,
+        digest: &Option<String>,
+    ) -> Option<Decision> {
+        match value {
+            JsonValue::String(url) => self.check_url_ssrf(url, selector, digest),
+            JsonValue::Array(items) if !items.is_empty() => {
+                for (index, item) in items.iter().enumerate() {
+                    let elem_sel = format!("{selector}[{index}]");
+                    match item {
+                        JsonValue::String(url) => {
+                            if let Some(decision) = self.check_url_ssrf(url, &elem_sel, digest) {
+                                return Some(decision);
+                            }
+                        }
+                        _ => {
+                            return Some(self.deny(
+                                DenyKind::InvalidType,
+                                format!("field {elem_sel} must be a string URL/host"),
+                                4,
+                                digest.clone(),
+                            ));
+                        }
+                    }
+                }
+                None
+            }
+            _ => Some(self.deny(
+                DenyKind::InvalidType,
+                format!("field {selector} must be a string URL/host"),
+                4,
+                digest.clone(),
+            )),
+        }
     }
 
     fn check_url_ssrf(
@@ -1028,11 +1416,46 @@ impl CompiledPolicy {
         selector: &str,
         digest: &Option<String>,
     ) -> Option<Decision> {
-        let host = extract_host(url)?;
-        if host.is_empty() {
-            return None;
+        if url.is_empty() || url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Some(self.deny(
+                DenyKind::SsrfBlocked,
+                format!(
+                    "field {selector} ({url:?}) is empty or contains whitespace/control characters"
+                ),
+                4,
+                digest.clone(),
+            ));
         }
-        let normalized = host.strip_suffix('.').unwrap_or(host);
+        let Some(host) = extract_host(url) else {
+            return Some(self.deny(
+                DenyKind::SsrfBlocked,
+                format!("field {selector} ({url:?}) has a missing or malformed host"),
+                4,
+                digest.clone(),
+            ));
+        };
+        if host.is_empty() {
+            return Some(self.deny(
+                DenyKind::SsrfBlocked,
+                format!("field {selector} ({url:?}) has an empty host"),
+                4,
+                digest.clone(),
+            ));
+        }
+        // F1: apply single-round percent-decoding + UTS46/fullwidth folding
+        // before checking localhost, zone IDs, and IP/inet_aton literals.
+        let normalized_owned = match normalize_ssrf_host(host) {
+            Ok(h) => h,
+            Err(reason) => {
+                return Some(self.deny(
+                    DenyKind::SsrfBlocked,
+                    format!("field {selector} ({url:?}) {reason}"),
+                    4,
+                    digest.clone(),
+                ));
+            }
+        };
+        let normalized = normalized_owned.as_str();
         if normalized.eq_ignore_ascii_case("localhost")
             || normalized.to_ascii_lowercase().ends_with(".localhost")
         {
@@ -1055,9 +1478,16 @@ impl CompiledPolicy {
                     digest.clone(),
                 ));
             }
+            return None;
         }
-        // DNS names cannot be resolved offline; the transport layer (M2)
-        // resolves and re-checks them. Documented limitation, see API.md.
+        if looks_like_numeric_host(normalized) {
+            return Some(self.deny(
+                DenyKind::SsrfBlocked,
+                format!("field {selector} ({url:?}) has an ambiguous numeric host {normalized:?}"),
+                4,
+                digest.clone(),
+            ));
+        }
         None
     }
 
@@ -1152,12 +1582,75 @@ pub fn path_has_prefix(value: &str, prefix: &str) -> bool {
     }
 }
 
-/// Lexical traversal/device check for a path value. Returns the reason when
-/// the path is rejected, else `None`. Purely lexical: no filesystem access,
-/// no symlink resolution (symlink escapes are out of scope for this
-/// lexical gate; see API.md).
+/// Compute the RFC 8785 (JCS) SHA-256 hex digest of a policy JSON document
+/// (D-4 / PDF §1.1 & §10.1). Validates the policy schema first.
+pub fn policy_digest(raw_json: &str) -> Result<String, CoreError> {
+    let _ = Policy::from_json(raw_json)?;
+    let value = parse_strict(raw_json)?;
+    crate::json::digest_json(&value)
+}
+
+/// Verify that `raw_json` is a valid policy whose RFC 8785 SHA-256 digest
+/// matches `expected_hex` (64 hexadecimal characters).
+pub fn verify_policy_digest(raw_json: &str, expected_hex: &str) -> Result<String, CoreError> {
+    let trimmed = expected_hex.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CoreError::Policy(
+            "expected policy SHA-256 digest must be 64 hexadecimal characters".to_string(),
+        ));
+    }
+    let actual = policy_digest(raw_json)?;
+    if !actual.eq_ignore_ascii_case(trimmed) {
+        return Err(CoreError::Policy(format!(
+            "policy SHA-256 digest mismatch: expected {trimmed}, actual {actual}"
+        )));
+    }
+    Ok(actual)
+}
+
+/// Verify that `path` resolves on the local filesystem to a canonical path
+/// whose ancestor is one of the canonicalized allowed `prefixes` (D-5 / PDF §3.4).
+fn verify_canonical_confinement(path: &str, prefixes: &[String]) -> Result<(), String> {
+    let canonical_target = std::fs::canonicalize(std::path::Path::new(path))
+        .map_err(|e| format!("canonical path resolution failed (fail-closed): {e}"))?;
+    for prefix in prefixes {
+        if let Ok(canonical_root) = std::fs::canonicalize(std::path::Path::new(prefix)) {
+            if canonical_target.starts_with(&canonical_root) {
+                return Ok(());
+            }
+        }
+    }
+    Err("canonicalized path escapes all allowed prefix roots (possible symlink escape)".to_string())
+}
+
+/// Lexical traversal/device check for a path value, including iterative
+/// percent-decoding (up to 4 rounds) to block `%2e%2e`, `..%2f`, `%252e`,
+/// `%00` and `..;` bypasses (A-04).
 #[must_use]
 pub fn path_traversal_reason(path: &str) -> Option<String> {
+    if let Some(reason) = lexical_traversal_check(path) {
+        return Some(reason);
+    }
+    let mut current = path.to_string();
+    for _ in 0..4 {
+        let Some(decoded) = percent_decode_once(&current) else {
+            break;
+        };
+        if decoded == current {
+            break;
+        }
+        if contains_encoded_dot_or_sep(&current) {
+            return Some("percent-encoded path traversal or separator sequence".to_string());
+        }
+        if let Some(reason) = lexical_traversal_check(&decoded) {
+            return Some(format!("encoded {reason}"));
+        }
+        current = decoded;
+    }
+    None
+}
+
+fn lexical_traversal_check(path: &str) -> Option<String> {
     if path.contains('\0') {
         return Some("NUL byte in path".to_string());
     }
@@ -1172,26 +1665,313 @@ pub fn path_traversal_reason(path: &str) -> Option<String> {
         return Some("drive-letter prefix".to_string());
     }
     for segment in path.split(['/', '\\']) {
-        if segment == ".." {
+        if segment == ".." || segment.starts_with("..;") {
             return Some("parent-directory (..) segment".to_string());
         }
     }
     None
 }
 
+fn contains_encoded_dot_or_sep(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+        || lower.contains("%252e")
+        || lower.contains("%252f")
+        || lower.contains("%255c")
+}
+
+fn percent_decode_once(s: &str) -> Option<String> {
+    if !s.contains('%') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn is_numeric_label(part: &str) -> bool {
+    if part.is_empty() {
+        return false;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        part.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+/// Returns `true` when an unresolved non-IPv6 host consists solely of numeric
+/// labels OR ends in a numeric TLD label (WHATWG "ends in a number" rule,
+/// Option B / Item 23e). Valid public IPv4/inet_aton addresses are already
+/// accepted by `parse_ip_lenient` before this check runs.
+fn looks_like_numeric_host(host: &str) -> bool {
+    if host.contains(':') {
+        return false;
+    }
+    let mut last_part = "";
+    let mut all_numeric = true;
+    let mut saw_part = false;
+    for part in host.split('.') {
+        if part.is_empty() {
+            return false;
+        }
+        saw_part = true;
+        last_part = part;
+        if !is_numeric_label(part) {
+            all_numeric = false;
+        }
+    }
+    saw_part && (all_numeric || is_numeric_label(last_part))
+}
+
+/// Fold Unicode fullwidth ASCII characters (`U+FF01..=U+FF5E`) and UTS46/IDNA
+/// dot equivalents (`U+3002`, `U+FF61`, `U+2024`) into their ASCII forms (F1).
+fn fold_host_unicode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '\u{FF01}'..='\u{FF5E}' => {
+                if let Some(ascii) = char::from_u32(c as u32 - 0xFEE0) {
+                    out.push(ascii);
+                }
+            }
+            '\u{3002}' | '\u{FF61}' | '\u{2024}' => out.push('.'),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Percent-decode a URL host strictly ONCE (F1). Rejects malformed `%` escapes
+/// and invalid UTF-8 fail-closed.
+fn percent_decode_host_once(input: &str) -> Result<String, &'static str> {
+    if !input.contains('%') {
+        return Ok(input.to_string());
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("has a malformed percent-encoding in host");
+            }
+            let Some(hi) = (bytes[i + 1] as char).to_digit(16) else {
+                return Err("has a malformed percent-encoding in host");
+            };
+            let Some(lo) = (bytes[i + 2] as char).to_digit(16) else {
+                return Err("has a malformed percent-encoding in host");
+            };
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "has invalid UTF-8 after percent-decoding host")
+}
+
+/// Returns `true` for Unicode invisible / format / default-ignorable / bidi
+/// control code points that WHATWG URL, IDNA, or `getaddrinfo` strip or
+/// misinterpret (WAVE-SSRF-2 / SEC-SSRF-2b).
+fn is_forbidden_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    ) || c.is_control()
+}
+
+/// Normalize an extracted URL host for SSRF classification (F1 + A-17 +
+/// WAVE-SSRF-2 + SEC-SSRF-2b + SEC-SSRF-2c):
+/// 1. Reject IPv6 zone IDs (`%eth0`, `%25eth0`) and Unicode format/Cf chars.
+/// 2. Fold fullwidth/UTS46 characters, percent-decode strictly once, and fold
+///    again (catching UTF-8 percent-encoded fullwidth or format chars too).
+/// 3. Reject any remaining `%` (e.g. double-encoded `%2531...`), format/Cf
+///    chars, control/space bytes, or authority delimiters (`/` `\` `?` `#` `@`).
+/// 4. Reject consecutive trailing dots (`localhost..`, `127.0.0.1..`, SEC-SSRF-2c)
+///    and strip at most one trailing DNS root dot.
+fn validate_normalized_host(trimmed: &str) -> Result<(), &'static str> {
+    if trimmed.is_empty() {
+        return Err("has an empty host after normalization");
+    }
+    if trimmed.contains('%') {
+        return Err("contains invalid or double-encoded percent sequence in host");
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@'))
+    {
+        return Err("contains forbidden delimiter or control byte in host");
+    }
+    // Option B (Item 23e FAILOPEN-INVALID): strict fail-closed host syntax.
+    // Colons are only valid inside a parseable IPv6 literal (rejects encoded
+    // ports like `127.0.0.1%3a80` or `localhost%3a80`).
+    if trimmed.contains(':') {
+        if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+            return Ok(());
+        }
+        return Err("contains forbidden colon in non-IPv6 host");
+    }
+    // Non-IPv6 hostnames: reject empty DNS labels (`..`, leading `.`), WHATWG
+    // forbidden host code points, replacement char U+FFFD, and Private Use
+    // Area code points. Underscore `_` is permitted in the standard profile
+    // for internal container/service hostnames (e.g. `my_service.internal`).
+    for label in trimmed.split('.') {
+        if label.is_empty() {
+            return Err("contains empty DNS label in host");
+        }
+        for c in label.chars() {
+            if c.is_ascii() {
+                if !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+                    return Err("contains forbidden host character");
+                }
+            } else if !c.is_alphanumeric()
+                || c == '\u{FFFD}'
+                || matches!(
+                    c,
+                    '\u{E000}'..='\u{F8FF}'
+                        | '\u{F0000}'..='\u{FFFFD}'
+                        | '\u{100000}'..='\u{10FFFD}'
+                )
+            {
+                return Err("contains forbidden non-ASCII host character");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn normalize_ssrf_host(raw: &str) -> Result<String, &'static str> {
+    // Fast path for clean ASCII hosts without `%`: avoids intermediate fold
+    // and percent-decode allocations while applying identical validation.
+    if raw.is_ascii() && !raw.contains('%') {
+        if raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err("contains forbidden delimiter or control byte in host");
+        }
+        if raw.ends_with("..") {
+            return Err("has invalid consecutive trailing dots in host");
+        }
+        let trimmed = raw.strip_suffix('.').unwrap_or(raw);
+        validate_normalized_host(trimmed)?;
+        return Ok(trimmed.to_string());
+    }
+    if raw.chars().any(is_forbidden_format_char) {
+        return Err("contains forbidden invisible or Unicode format characters in host");
+    }
+    if raw.contains(':') && raw.contains('%') {
+        return Err("targets a scoped IPv6 address with zone ID");
+    }
+    let folded_pre = fold_host_unicode(raw);
+    if folded_pre.contains(':') && folded_pre.contains('%') {
+        return Err("targets a scoped IPv6 address with zone ID");
+    }
+    let decoded = percent_decode_host_once(&folded_pre)?;
+    if decoded.chars().any(is_forbidden_format_char) {
+        return Err(
+            "contains forbidden invisible or Unicode format characters after decoding host",
+        );
+    }
+    let folded = fold_host_unicode(&decoded);
+    if folded.chars().any(is_forbidden_format_char) {
+        return Err("contains forbidden invisible or Unicode format characters in host");
+    }
+    if folded.contains(':') && folded.contains('%') {
+        return Err("targets a scoped IPv6 address with zone ID");
+    }
+    if folded.ends_with("..") {
+        return Err("has invalid consecutive trailing dots in host");
+    }
+    let trimmed = folded.strip_suffix('.').unwrap_or(&folded);
+    validate_normalized_host(trimmed)?;
+    Ok(trimmed.to_string())
+}
+
+fn is_valid_port(port_str: &str, allow_empty: bool) -> bool {
+    if port_str.is_empty() {
+        return allow_empty;
+    }
+    if !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    matches!(port_str.parse::<u16>(), Ok(p) if p > 0)
+}
+
 /// Extract the host from a URL or bare host string: strip the scheme and
-/// userinfo, handle `[IPv6]` literals, strip the port. Returns `None` when
-/// there is no host part at all.
+/// userinfo, handle `[IPv6]` literals, validate and strip the port. Rejects:
+/// - any backslash inside the authority (F3);
+/// - any URL with a scheme missing `"://"` such as `http:/127.0.0.1/` or
+///   `http:127.0.0.1/` (WAVE-SSRF-1 / SEC-SSRF-2a);
+/// - malformed schemes, bare paths without a scheme, and malformed/duplicate
+///   or out-of-range ports outside `1..=65535` (Option B / Item 23e).
 #[must_use]
 pub fn extract_host(value: &str) -> Option<&str> {
-    let after_scheme = match value.split_once("://") {
-        Some((_, rest)) => rest,
-        None => value,
+    let (has_scheme_sep, after_scheme) = match value.split_once("://") {
+        Some((scheme, rest)) => {
+            let bytes = scheme.as_bytes();
+            if bytes.is_empty()
+                || !bytes[0].is_ascii_alphabetic()
+                || !bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            {
+                return None;
+            }
+            (true, rest)
+        }
+        None => (false, value),
     };
+    if !has_scheme_sep {
+        if value.parse::<std::net::IpAddr>().is_ok() {
+            return Some(value);
+        }
+        if let Some((base_v6, _)) = value.split_once('%') {
+            if base_v6.parse::<std::net::Ipv6Addr>().is_ok() {
+                return Some(value);
+            }
+        }
+        if value.contains(['/', '?', '#']) {
+            return None;
+        }
+    }
     let authority_end = after_scheme
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..authority_end];
+    if authority.contains('\\') {
+        return None;
+    }
     let hostport = match authority.rsplit_once('@') {
         Some((_, after)) => after,
         None => authority,
@@ -1200,56 +1980,44 @@ pub fn extract_host(value: &str) -> Option<&str> {
         return None;
     }
     if let Some(bracketed) = hostport.strip_prefix('[') {
-        return match bracketed.find(']') {
-            Some(end) => Some(&bracketed[..end]),
-            None => None,
-        };
+        let end = bracketed.find(']')?;
+        if end == 0 {
+            return None;
+        }
+        let inside = &bracketed[..end];
+        if inside.contains('[') {
+            return None;
+        }
+        let after_bracket = &bracketed[end + 1..];
+        if !after_bracket.is_empty() {
+            let port_str = after_bracket.strip_prefix(':')?;
+            if !is_valid_port(port_str, has_scheme_sep) {
+                return None;
+            }
+        }
+        return Some(inside);
     }
-    // A bare IPv6 literal without brackets: try it whole before splitting
-    // off a "port".
     if hostport.contains(':') && hostport.parse::<std::net::IpAddr>().is_ok() {
         return Some(hostport);
     }
     match hostport.find(':') {
-        Some(colon) => Some(&hostport[..colon]),
+        Some(colon) => {
+            let h = &hostport[..colon];
+            let port_str = &hostport[colon + 1..];
+            if h.is_empty() || !is_valid_port(port_str, has_scheme_sep) {
+                return None;
+            }
+            if !has_scheme_sep
+                && matches!(
+                    h.to_ascii_lowercase().as_str(),
+                    "http" | "https" | "ftp" | "ftps" | "ws" | "wss" | "file" | "gopher"
+                )
+            {
+                return None;
+            }
+            Some(h)
+        }
         None => Some(hostport),
-    }
-}
-
-/// Name of the last segment of a selector (`"config.targets[0].path"` →
-/// `"path"`; `"path[0]"` → `"path"`).
-fn last_segment_name(selector: &str) -> &str {
-    let segment = selector.rsplit('.').next().unwrap_or(selector);
-    match segment.find('[') {
-        Some(index) => &segment[..index],
-        None => segment,
-    }
-}
-
-/// Collect `(selector, leaf value)` pairs for every scalar leaf of a JSON
-/// value, with selectors in `a.b[0].c` form.
-fn collect_leaves<'a>(
-    value: &'a JsonValue,
-    prefix: String,
-    out: &mut Vec<(String, &'a JsonValue)>,
-) {
-    match value {
-        JsonValue::Object(entries) => {
-            for (key, val) in entries {
-                let selector = if prefix.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{prefix}.{key}")
-                };
-                collect_leaves(val, selector, out);
-            }
-        }
-        JsonValue::Array(items) => {
-            for (index, val) in items.iter().enumerate() {
-                collect_leaves(val, format!("{prefix}[{index}]"), out);
-            }
-        }
-        _ => out.push((prefix, value)),
     }
 }
 
@@ -1282,7 +2050,8 @@ pub fn sanitize_args(args: &JsonValue, reserved_keys: &[String]) -> JsonValue {
 }
 
 fn is_reserved_key(key: &str, reserved_keys: &[String]) -> bool {
-    key.starts_with("_selektron_") || reserved_keys.iter().any(|r| r == key)
+    key.to_ascii_lowercase().starts_with("_selektron_")
+        || reserved_keys.iter().any(|r| r.eq_ignore_ascii_case(key))
 }
 
 #[cfg(test)]
@@ -1762,5 +2531,1319 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn path_prefixes_enforce_traversal_unconditionally_and_block_encoded_bypasses() {
+        let engine = policy(
+            r#"{"policy_version": 1, "tool_rules": {"read_file": {"path_prefixes": ["/public/"]}}}"#,
+        );
+        for bad in [
+            r#"{"path": "/public/../secret"}"#,
+            r#"{"path": "/public/../../etc/passwd"}"#,
+            r#"{"path": "/public/%2e%2e/secret"}"#,
+            r#"{"path": "/public/%2E%2E/secret"}"#,
+            r#"{"path": "/public/..%2fsecret"}"#,
+            r#"{"path": "/public/%252e%252e/secret"}"#,
+            r#"{"path": "/public/..;/secret"}"#,
+        ] {
+            let call = args(bad);
+            assert!(
+                matches!(
+                    engine.evaluate(&input("read_file", &call)),
+                    Decision::Deny {
+                        reason: DenyReason {
+                            kind: DenyKind::PathTraversal,
+                            ..
+                        },
+                        stage: 4,
+                        ..
+                    }
+                ),
+                "path {bad} must be denied as PathTraversal"
+            );
+        }
+        assert!(engine
+            .evaluate(&input("read_file", &args(r#"{"path": "/public/x"}"#)))
+            .is_allow());
+        assert!(matches!(
+            engine.evaluate(&input("read_file", &args(r#"{"path": "/etc/passwd"}"#))),
+            Decision::Deny {
+                reason: DenyReason {
+                    kind: DenyKind::PathPrefix,
+                    ..
+                },
+                stage: 4,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ssrf_blocks_inet_aton_zone_ids_backslash_whitespace_and_malformed_urls() {
+        let engine = policy(
+            r#"{"policy_version": 1, "tool_rules": {"fetch_url": {"check_urls_for_ssrf": true}}}"#,
+        );
+        for url in [
+            "http://127.1/",
+            "http://127.0.1/",
+            "http://0x7f.1/",
+            "http://0177.1/",
+            "http://017700000001/",
+            "http://[fec0::1]/",
+            "http://[5f00::1]/",
+            "http://[fe80::1%eth0]/",
+            "http://[fe80::1%25eth0]/",
+            "http://127.0.0.1\\@8.8.8.8/",
+            "http://127.0.0.\t1/",
+            "http://[::1",
+            "http:///",
+            "http://:80/",
+            "",
+        ] {
+            let call = JsonValue::Object(vec![(
+                "url".to_string(),
+                JsonValue::String(url.to_string()),
+            )]);
+            let decision = engine.evaluate(&input("fetch_url", &call));
+            assert!(
+                matches!(
+                    decision,
+                    Decision::Deny {
+                        reason: DenyReason {
+                            kind: DenyKind::SsrfBlocked,
+                            ..
+                        },
+                        stage: 4,
+                        ..
+                    }
+                ),
+                "URL {url:?} must be SSRF-denied, got {decision:?}"
+            );
+        }
+        assert!(engine
+            .evaluate(&input("fetch_url", &args(r#"{"url": "http://8.8.8.8/"}"#)))
+            .is_allow());
+    }
+
+    #[test]
+    fn reserved_keys_case_insensitive_stage3_name_mismatch_policy_digest_and_selector_cap() {
+        let engine = policy(r#"{"policy_version": 1, "reserved_keys": ["_internal"]}"#);
+        let call = args(r#"{"_SELEKTRON_APPROVAL": true, "_INTERNAL": 1, "ok": 2}"#);
+        match engine.evaluate(&input("any", &call)) {
+            Decision::Allow { sanitized_args, .. } => {
+                assert_eq!(sanitized_args.get("_SELEKTRON_APPROVAL"), None);
+                assert_eq!(sanitized_args.get("_INTERNAL"), None);
+                assert_eq!(
+                    sanitized_args.get("ok").and_then(JsonValue::as_f64),
+                    Some(2.0)
+                );
+            }
+            Decision::Deny { reason, .. } => panic!("must allow, got {}", reason.message),
+        }
+
+        let def = crate::manifest::ToolDefinition {
+            name: "fetch_url".to_string(),
+            description: "Fetch".to_string(),
+            input_schema: JsonValue::Object(vec![]),
+        };
+        let d = crate::manifest::tool_digest(&def).unwrap();
+        let manifest = crate::manifest::Manifest {
+            manifest_version: 1,
+            tools: vec![crate::manifest::pin_from_definition(&def, &d)],
+        };
+        let call = args("{}");
+        assert!(matches!(
+            engine.evaluate(&EvaluationInput {
+                tool_name: "read_file",
+                args: &call,
+                tool_definition: Some(&def),
+                manifest: Some(&manifest),
+            }),
+            Decision::Deny {
+                reason: DenyReason {
+                    kind: DenyKind::ToolNotPinned,
+                    ..
+                },
+                stage: 3,
+                ..
+            }
+        ));
+
+        let raw_a = r#"{"policy_version": 1, "allow_tools": ["read_file"]}"#;
+        let raw_b = r#"{"allow_tools": ["read_file"], "policy_version": 1}"#;
+        let digest = policy_digest(raw_a).unwrap();
+        assert_eq!(digest, policy_digest(raw_b).unwrap());
+        assert!(verify_policy_digest(raw_a, &digest).is_ok());
+        assert!(verify_policy_digest(raw_a, &"0".repeat(64)).is_err());
+        assert!(verify_policy_digest(raw_a, "not-hex").is_err());
+
+        assert!(Policy::from_json(
+            r#"{"policy_version": 1, "tool_rules": {"t": {"numeric_bounds": {"items[999999].n": {"min": 0, "max": 1}}}}}"#
+        )
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_paths_blocks_symlink_escape() {
+        let base = std::env::temp_dir().join(format!("selektron-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let public = base.join("public");
+        let secret = base.join("secret.txt");
+        std::fs::create_dir_all(&public).unwrap();
+        std::fs::write(&secret, "top-secret").unwrap();
+        let ok_file = public.join("ok.txt");
+        std::fs::write(&ok_file, "ok").unwrap();
+        let escape_link = public.join("link.txt");
+        std::os::unix::fs::symlink(&secret, &escape_link).unwrap();
+
+        let pol_json = serde_json::json!({
+            "policy_version": 1,
+            "tool_rules": {
+                "read_file": {
+                    "path_prefixes": [public.to_str().unwrap()],
+                    "canonicalize_paths": true
+                }
+            }
+        })
+        .to_string();
+        let engine = policy(&pol_json);
+
+        let ok_args = JsonValue::Object(vec![(
+            "path".to_string(),
+            JsonValue::String(ok_file.to_str().unwrap().to_string()),
+        )]);
+        assert!(engine.evaluate(&input("read_file", &ok_args)).is_allow());
+
+        let esc_args = JsonValue::Object(vec![(
+            "path".to_string(),
+            JsonValue::String(escape_link.to_str().unwrap().to_string()),
+        )]);
+        assert!(matches!(
+            engine.evaluate(&input("read_file", &esc_args)),
+            Decision::Deny {
+                reason: DenyReason {
+                    kind: DenyKind::PathTraversal,
+                    ..
+                },
+                stage: 4,
+                ..
+            }
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f1_and_f3_ssrf_percent_encoded_unicode_and_backslash_authority_denied() {
+        let engine = policy(
+            r#"{"policy_version": 1, "tool_rules": {"fetch_url": {"check_urls_for_ssrf": true}}}"#,
+        );
+        // F1: all 13 verified percent-encoded and fullwidth/UTS46 bypass cases -> DENY.
+        let f1_cases = [
+            "http://%31%32%37.0.0.1/",
+            "http://127.0.0.1%2e/",
+            "http://%31%32%37%2e%30%2e%30%2e%31/",
+            "http://0x7f%2e0%2e0%2e1/",
+            "http://%31%32%37.1/",
+            "http://%30%78%37%66%30%30%30%30%30%31/",
+            "http://%31%39%32.168.0.1/",
+            "http://LOCALHOST%2e/",
+            "http://%6c%6f%63%61%6c%68%6f%73%74/",
+            "http://%6c%6f%63%61%6c%68%6f%73%74%2e/",
+            "http://\u{FF4C}ocalhost/",
+            "http://localhost\u{FF0E}/",
+            "http://\u{FF11}\u{FF12}\u{FF17}.0.0.1/",
+            // Double-encoded host (invalid in WHATWG/DNS) fails closed too.
+            "http://%2531%32%37.0.0.1/",
+            // F3: backslash before '@' (curl vs WHATWG differential) + reverse.
+            "http://8.8.8.8\\@127.0.0.1/",
+            "http://127.0.0.1\\@8.8.8.8/",
+        ];
+        for url in f1_cases {
+            let call = JsonValue::Object(vec![(
+                "url".to_string(),
+                JsonValue::String(url.to_string()),
+            )]);
+            let decision = engine.evaluate(&input("fetch_url", &call));
+            assert!(
+                matches!(
+                    decision,
+                    Decision::Deny {
+                        reason: DenyReason {
+                            kind: DenyKind::SsrfBlocked,
+                            ..
+                        },
+                        stage: 4,
+                        ..
+                    }
+                ),
+                "F1/F3 URL {url:?} must be SSRF-denied, got {decision:?}"
+            );
+        }
+        // Negative controls: public IP (plain and single-round percent-encoded) -> ALLOW.
+        for ok_url in ["http://8.8.8.8/", "http://%38%2e%38%2e%38%2e%38/"] {
+            let call = JsonValue::Object(vec![(
+                "url".to_string(),
+                JsonValue::String(ok_url.to_string()),
+            )]);
+            assert!(
+                engine.evaluate(&input("fetch_url", &call)).is_allow(),
+                "control URL {ok_url:?} must be ALLOWed"
+            );
+        }
+    }
+
+    #[test]
+    fn f2_object_and_array_of_objects_in_url_or_path_denied_as_invalid_type() {
+        let engine = policy(
+            r#"{
+                "policy_version": 1,
+                "tool_rules": {
+                    "fetch_url": {"check_urls_for_ssrf": true},
+                    "read_file": {"path_prefixes": ["/public/"], "forbid_dotdot": true}
+                }
+            }"#,
+        );
+        // F2: 8 object/array-of-object bypass cases -> all DENY InvalidType (stage 4).
+        let url_cases = [
+            r#"{"url": {"u": "http://127.0.0.1"}}"#,
+            r#"{"url": {"href": "http://169.254.169.254/"}}"#,
+            r#"{"url": [{"u": "http://127.0.0.1"}]}"#,
+            r#"{"url": {}}"#,
+            r#"{"url": []}"#,
+        ];
+        for raw in url_cases {
+            let d = engine.evaluate_json("fetch_url", raw, None, None);
+            assert!(
+                matches!(
+                    d,
+                    Decision::Deny {
+                        reason: DenyReason {
+                            kind: DenyKind::InvalidType,
+                            ..
+                        },
+                        stage: 4,
+                        ..
+                    }
+                ),
+                "F2 fetch_url {raw} must deny InvalidType, got {d:?}"
+            );
+        }
+        let path_cases = [
+            r#"{"path": {"p": "/etc/passwd"}}"#,
+            r#"{"path": {"x": "/public/../secret"}}"#,
+            r#"{"path": [{"p": "/etc/passwd"}]}"#,
+        ];
+        for raw in path_cases {
+            let d = engine.evaluate_json("read_file", raw, None, None);
+            assert!(
+                matches!(
+                    d,
+                    Decision::Deny {
+                        reason: DenyReason {
+                            kind: DenyKind::InvalidType,
+                            ..
+                        },
+                        stage: 4,
+                        ..
+                    }
+                ),
+                "F2 read_file {raw} must deny InvalidType, got {d:?}"
+            );
+        }
+        // Negative controls remain DENY.
+        for (tool, raw) in [
+            ("fetch_url", r#"{"url": 123}"#),
+            ("fetch_url", r#"{"url": null}"#),
+            ("fetch_url", r#"{"url": true}"#),
+            ("fetch_url", r#"{"url": ["http://127.0.0.1"]}"#),
+            ("fetch_url", r#"{"url": {"url": "http://127.0.0.1"}}"#),
+            ("read_file", r#"{"path": 123}"#),
+        ] {
+            assert!(
+                !engine.evaluate_json(tool, raw, None, None).is_allow(),
+                "F2 control {tool} {raw} must stay DENY"
+            );
+        }
+    }
+
+    #[test]
+    fn a32_integral_float_policy_version_and_custom_non_url_field_boundary() {
+        // A-32: per RFC 8785 (JCS), integral 1.0 equals 1; fractional 1.5 is rejected.
+        assert!(Policy::from_json(r#"{"policy_version": 1.0}"#).is_ok());
+        assert!(Policy::from_json(r#"{"policy_version": 1.5}"#).is_err());
+
+        // Non-URL / non-path custom field names still require explicit string_patterns.
+        let engine = policy(
+            r#"{
+                "policy_version": 1,
+                "tool_rules": {
+                    "t": {"path_prefixes": ["/public/"], "check_urls_for_ssrf": true}
+                }
+            }"#,
+        );
+        assert!(engine
+            .evaluate_json("t", r#"{"custom_note": "http://127.0.0.1/"}"#, None, None)
+            .is_allow());
+        assert!(engine
+            .evaluate_json("t", r#"{"memo_body": "/etc/passwd"}"#, None, None)
+            .is_allow());
+    }
+
+    #[test]
+    fn scheme_without_slashes_denied() {
+        // Items 1 & 6 / Test #1: all 16 scheme-without-"://" SSRF variants must DENY.
+        let engine = policy(
+            r#"{"policy_version": 1, "tool_rules": {"fetch_url": {"check_urls_for_ssrf": true}}}"#,
+        );
+        let variants = [
+            "http:/127.0.0.1/",
+            "http:127.0.0.1/",
+            "HTTP:/127.0.0.1/",
+            "HtTp:/127.0.0.1/",
+            "https:/127.0.0.1/",
+            "ftp:/127.0.0.1/",
+            "http:/\\/127.0.0.1/",
+            "http:/\\127.0.0.1/",
+            "http:127.0.0.1:80/",
+            "http:/127.0.0.1:80/",
+            "HTTP:127.0.0.1/",
+            "http:/localhost/",
+            "http:localhost/",
+            "ws:/127.0.0.1/",
+            "http:/%31%32%37.0.0.1/",
+            "http:127.0.0.1%2e/",
+        ];
+        for url in variants {
+            let call = JsonValue::Object(vec![(
+                "url".to_string(),
+                JsonValue::String(url.to_string()),
+            )]);
+            let d = engine.evaluate(&input("fetch_url", &call));
+            assert!(
+                matches!(
+                    d,
+                    Decision::Deny {
+                        reason: DenyReason {
+                            kind: DenyKind::SsrfBlocked,
+                            ..
+                        },
+                        stage: 4,
+                        ..
+                    }
+                ),
+                "SEC-SSRF-2a {url:?} must DENY, got {d:?}"
+            );
+        }
+        for ok in [
+            "http://8.8.8.8/",
+            "https://example.com:443/ok",
+            "8.8.8.8:80",
+        ] {
+            let call =
+                JsonValue::Object(vec![("url".to_string(), JsonValue::String(ok.to_string()))]);
+            assert!(
+                engine.evaluate(&input("fetch_url", &call)).is_allow(),
+                "control {ok:?} must ALLOW"
+            );
+        }
+    }
+
+    #[test]
+    fn format_chars_never_allow() {
+        // Items 2 & 7 / Test #2: 12 Cf bypass code points x 4 forms = 48 DENY cases.
+        let engine = policy(
+            r#"{"policy_version": 1, "tool_rules": {"fetch_url": {"check_urls_for_ssrf": true}}}"#,
+        );
+        let bypass_cps: &[char] = &[
+            '\u{00AD}', '\u{034F}', '\u{180E}', '\u{200B}', '\u{2060}', '\u{2061}', '\u{2062}',
+            '\u{2063}', '\u{2064}', '\u{FE00}', '\u{FE0F}', '\u{FEFF}',
+        ];
+        for &cp in bypass_cps {
+            let mut utf8 = [0u8; 4];
+            let encoded = cp.encode_utf8(&mut utf8);
+            let pct: String = encoded.bytes().map(|b| format!("%{b:02x}")).collect();
+            let cases = [
+                format!("http://{cp}127.0.0.1/"),
+                format!("http://127.0.0.1{cp}/"),
+                format!("http://127.0.{cp}0.1/"),
+                format!("http://127.0.0.1{pct}/"),
+            ];
+            for url in cases {
+                let call =
+                    JsonValue::Object(vec![("url".to_string(), JsonValue::String(url.clone()))]);
+                let d = engine.evaluate(&input("fetch_url", &call));
+                assert!(
+                    !d.is_allow(),
+                    "SEC-SSRF-2b format char U+{:04X} ({url:?}) must DENY",
+                    cp as u32
+                );
+            }
+        }
+        // Documented 18 Cf/bidi code points (posture INVALID; also total & fail-closed).
+        let other_cf: &[char] = &[
+            '\u{200C}', '\u{200D}', '\u{2065}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+            '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}',
+            '\u{061C}', '\u{FFF0}', '\u{FFF8}', '\u{FFFB}',
+        ];
+        for &cp in other_cf {
+            let url = format!("http://127.0.0.1{cp}/");
+            let call = JsonValue::Object(vec![("url".to_string(), JsonValue::String(url))]);
+            let _ = engine.evaluate(&input("fetch_url", &call));
+        }
+    }
+
+    #[test]
+    fn localhost_double_trailing_dot_denied() {
+        // Item 16 / Test #3: consecutive trailing dots fail closed.
+        let engine = policy(
+            r#"{"policy_version": 1, "tool_rules": {"fetch_url": {"check_urls_for_ssrf": true}}}"#,
+        );
+        for url in [
+            "http://localhost../",
+            "http://localhost.../",
+            "http://127.0.0.1../",
+        ] {
+            let call = JsonValue::Object(vec![(
+                "url".to_string(),
+                JsonValue::String(url.to_string()),
+            )]);
+            assert!(
+                !engine.evaluate(&input("fetch_url", &call)).is_allow(),
+                "SEC-SSRF-2c {url:?} must DENY"
+            );
+        }
+        let ok = JsonValue::Object(vec![(
+            "url".to_string(),
+            JsonValue::String("http://8.8.8.8./".to_string()),
+        )]);
+        assert!(engine.evaluate(&input("fetch_url", &ok)).is_allow());
+    }
+
+    #[test]
+    fn stage4_case_insensitive_and_plural() {
+        // Items 5 & 14 / Test #9: case variants, plurals, expanded URL/path names, 3-level nesting.
+        let engine = policy(
+            r#"{
+                "policy_version": 1,
+                "tool_rules": {
+                    "fetch_url": {"check_urls_for_ssrf": true},
+                    "read_file": {"path_prefixes": ["/public/"], "forbid_dotdot": true}
+                }
+            }"#,
+        );
+        let url_keys = [
+            "URL",
+            "Url",
+            "uRL",
+            "HOST",
+            "HOSTNAME",
+            "ENDPOINT",
+            "URI",
+            "targetUrl",
+            "href",
+            "link",
+            "base_url",
+            "callback_url",
+            "redirect_uri",
+            "dest",
+            "destination",
+            "address",
+            "server",
+            "server_url",
+            "request_url",
+            "download_url",
+            "webhook",
+            "endpoint_url",
+            "api_url",
+            "source",
+            "location",
+            "remote",
+            "remote_url",
+            "url_path",
+            "path_url",
+            "uri_string",
+        ];
+        for key in url_keys {
+            let raw = format!(r#"{{"{key}": "http://127.0.0.1/"}}"#);
+            assert!(
+                !engine
+                    .evaluate_json("fetch_url", &raw, None, None)
+                    .is_allow(),
+                "SEC-S4-1a URL key {key:?} must DENY"
+            );
+        }
+        assert!(!engine
+            .evaluate_json(
+                "fetch_url",
+                r#"{"urls": ["http://127.0.0.1/"]}"#,
+                None,
+                None
+            )
+            .is_allow());
+        assert!(!engine
+            .evaluate_json(
+                "fetch_url",
+                r#"{"a": {"b": {"c": {"URL": "http://127.0.0.1/"}}}}"#,
+                None,
+                None
+            )
+            .is_allow());
+
+        let path_keys = [
+            "PATH",
+            "Path",
+            "file_path",
+            "filepath",
+            "filePath",
+            "FILE_PATH",
+            "File_Path",
+            "file",
+            "filename",
+            "file_name",
+            "dir",
+            "directory",
+            "folder",
+            "root",
+            "src",
+            "source_path",
+            "target",
+            "target_path",
+            "output",
+            "output_path",
+            "input",
+            "input_path",
+        ];
+        for key in path_keys {
+            let raw = format!(r#"{{"{key}": "/public/../secret"}}"#);
+            assert!(
+                !engine
+                    .evaluate_json("read_file", &raw, None, None)
+                    .is_allow(),
+                "SEC-S4-1a path key {key:?} must DENY"
+            );
+        }
+        assert!(!engine
+            .evaluate_json(
+                "read_file",
+                r#"{"paths": ["/public/../secret"]}"#,
+                None,
+                None
+            )
+            .is_allow());
+        assert!(!engine
+            .evaluate_json(
+                "read_file",
+                r#"{"a": {"b": {"c": {"PATH": "/public/../secret"}}}}"#,
+                None,
+                None
+            )
+            .is_allow());
+        assert!(engine
+            .evaluate_json(
+                "fetch_url",
+                r#"{"targetUrl": "https://example.com/"}"#,
+                None,
+                None
+            )
+            .is_allow());
+        assert!(engine
+            .evaluate_json("read_file", r#"{"filePath": "/public/ok.txt"}"#, None, None)
+            .is_allow());
+    }
+
+    #[test]
+    fn evaluate_json_oversize_and_depth_edges() {
+        // Item 21 / Test #16: 4 MiB boundary, depth 64/65, numeric ULP, malformed JSON edges.
+        let engine = policy(
+            r#"{
+                "policy_version": 1,
+                "tool_rules": {
+                    "read_file": {
+                        "path_prefixes": ["/public/"],
+                        "forbid_dotdot": true,
+                        "numeric_bounds": {"limit": {"min": 0, "max": 100}},
+                        "string_patterns": {"name": "^[A-Za-z0-9._-]+$"}
+                    }
+                }
+            }"#,
+        );
+        let prefix = r#"{"path":"/public/a","blob":""#;
+        let suffix = r#""}"#;
+        let fill_ok = "a".repeat(MAX_PAYLOAD_BYTES - prefix.len() - suffix.len());
+        let exact_4m = format!("{prefix}{fill_ok}{suffix}");
+        assert_eq!(exact_4m.len(), MAX_PAYLOAD_BYTES);
+        assert!(engine
+            .evaluate_json("read_file", &exact_4m, None, None)
+            .is_allow());
+        let over_4m = format!("{prefix}{fill_ok}a{suffix}");
+        assert_eq!(over_4m.len(), MAX_PAYLOAD_BYTES + 1);
+        assert!(matches!(
+            engine.evaluate_json("read_file", &over_4m, None, None),
+            Decision::Deny {
+                reason: DenyReason {
+                    kind: DenyKind::PayloadTooLarge,
+                    ..
+                },
+                stage: 1,
+                ..
+            }
+        ));
+        let d64 = format!("{{\"a\":{}}}", "[".repeat(63) + "1" + &"]".repeat(63));
+        assert!(engine
+            .evaluate_json("read_file", &d64, None, None)
+            .is_allow());
+        let d65 = format!("{{\"a\":{}}}", "[".repeat(64) + "1" + &"]".repeat(64));
+        assert!(matches!(
+            engine.evaluate_json("read_file", &d65, None, None),
+            Decision::Deny {
+                reason: DenyReason {
+                    kind: DenyKind::DepthExceeded,
+                    ..
+                },
+                stage: 1,
+                ..
+            }
+        ));
+        assert!(engine
+            .evaluate_json("read_file", r#"{"limit": -0.0}"#, None, None)
+            .is_allow());
+        assert!(engine
+            .evaluate_json("read_file", r#"{"limit": 100.0}"#, None, None)
+            .is_allow());
+        assert!(matches!(
+            engine.evaluate_json("read_file", r#"{"limit": 100.00000000000001}"#, None, None),
+            Decision::Deny {
+                reason: DenyReason {
+                    kind: DenyKind::NumericBound,
+                    ..
+                },
+                stage: 5,
+                ..
+            }
+        ));
+        for bad in [
+            "",
+            "{",
+            "null",
+            "123",
+            "[]",
+            r#"{"a":1,"a":2}"#,
+            r#"{"a":{"k":1,"k":2}}"#,
+            r#"{"limit": NaN}"#,
+            r#"{"limit": Infinity}"#,
+            r#"{"limit": 1e999}"#,
+        ] {
+            assert!(
+                !engine
+                    .evaluate_json("read_file", bad, None, None)
+                    .is_allow(),
+                "malformed edge {bad:?} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn evaluate_200k_calls_no_growth() {
+        // Item 21 / Test #19: sustained 200k evaluations (fast in-process soak, zero panics).
+        let engine = policy(
+            r#"{
+                "policy_version": 1,
+                "tool_rules": {
+                    "read_file": {
+                        "path_prefixes": ["/public/"],
+                        "forbid_dotdot": true,
+                        "numeric_bounds": {"limit": {"min": 0, "max": 100}},
+                        "string_patterns": {"name": "^[A-Za-z0-9._-]+$"}
+                    },
+                    "fetch_url": {"check_urls_for_ssrf": true}
+                }
+            }"#,
+        );
+        let parsed_ok = args(r#"{"path": "/public/a.txt", "limit": 10, "name": "a.txt"}"#);
+        let parsed_bad = args(r#"{"path": "/public/../secret", "limit": 10, "name": "a.txt"}"#);
+        let url_ok = args(r#"{"url": "https://example.com/ok"}"#);
+        let url_bad = args(r#"{"url": "http://127.0.0.1/admin"}"#);
+        let mut allows = 0usize;
+        let mut denies = 0usize;
+        for i in 0..200_000usize {
+            let d = match i % 4 {
+                0 => engine.evaluate(&input("read_file", &parsed_ok)),
+                1 => engine.evaluate(&input("read_file", &parsed_bad)),
+                2 => engine.evaluate(&input("fetch_url", &url_ok)),
+                _ => engine.evaluate(&input("fetch_url", &url_bad)),
+            };
+            if d.is_allow() {
+                allows += 1;
+            } else {
+                denies += 1;
+            }
+        }
+        assert_eq!(allows, 100_000);
+        assert_eq!(denies, 100_000);
+    }
+
+    #[test]
+    fn fv4_2_stage4_cross_class_url_under_path_and_path_under_url_denied() {
+        // Item 3 (F-V4-2): URL under path-ish keys and traversal under URL-ish keys must DENY.
+        let engine = policy(
+            r#"{
+                "policy_version": 1,
+                "tool_rules": {
+                    "fetch_url": {"check_urls_for_ssrf": true},
+                    "read_file": {"path_prefixes": ["/public/"], "forbid_dotdot": true},
+                    "dual_tool": {
+                        "path_prefixes": ["/public/"],
+                        "forbid_dotdot": true,
+                        "check_urls_for_ssrf": true
+                    }
+                }
+            }"#,
+        );
+        for key in ["filepath", "file_path", "file", "dir", "target_path"] {
+            let raw = format!(r#"{{"{key}": "http://127.0.0.1/"}}"#);
+            assert!(
+                !engine
+                    .evaluate_json("fetch_url", &raw, None, None)
+                    .is_allow(),
+                "F-V4-2 fetch_url {raw} must DENY"
+            );
+        }
+        assert!(!engine
+            .evaluate_json(
+                "fetch_url",
+                r#"{"file_path": {"filepath": "http://localhost/"}}"#,
+                None,
+                None
+            )
+            .is_allow());
+        for key in ["uri", "URL", "endpoint", "link", "href"] {
+            let raw = format!(r#"{{"{key}": "/public/../secret"}}"#);
+            assert!(
+                !engine
+                    .evaluate_json("read_file", &raw, None, None)
+                    .is_allow(),
+                "F-V4-2 read_file {raw} must DENY"
+            );
+        }
+        // Same-class controls DENY.
+        assert!(!engine
+            .evaluate_json("fetch_url", r#"{"url": "http://127.0.0.1/"}"#, None, None)
+            .is_allow());
+        assert!(!engine
+            .evaluate_json("read_file", r#"{"path": "/public/../secret"}"#, None, None)
+            .is_allow());
+        // Benign controls ALLOW (including dual-rule tool with both path + URL).
+        assert!(engine
+            .evaluate_json(
+                "fetch_url",
+                r#"{"filepath": "https://example.com/"}"#,
+                None,
+                None
+            )
+            .is_allow());
+        assert!(engine
+            .evaluate_json("read_file", r#"{"uri": "/public/ok.txt"}"#, None, None)
+            .is_allow());
+        assert!(engine
+            .evaluate_json(
+                "dual_tool",
+                r#"{"path": "/public/ok.txt", "url": "https://example.com/"}"#,
+                None,
+                None
+            )
+            .is_allow());
+    }
+
+    #[test]
+    fn fv4_3_trailing_and_leading_whitespace_keys_denied() {
+        // Item 4 (F-V4-3): all 9 trailing whitespace/NBSP/ZWSP/CR/LF/TAB key variants + leading space.
+        let engine = policy(
+            r#"{
+                "policy_version": 1,
+                "tool_rules": {
+                    "fetch_url": {"check_urls_for_ssrf": true},
+                    "read_file": {"path_prefixes": ["/public/"], "forbid_dotdot": true}
+                }
+            }"#,
+        );
+        for key in [
+            "URL ",
+            "url ",
+            "URL\u{00a0}",
+            "URL\u{200b}",
+            "URL\n",
+            " URL",
+        ] {
+            let call = JsonValue::Object(vec![(
+                key.to_string(),
+                JsonValue::String("http://127.0.0.1/".to_string()),
+            )]);
+            assert!(
+                !engine.evaluate(&input("fetch_url", &call)).is_allow(),
+                "F-V4-3 URL key {key:?} must DENY"
+            );
+        }
+        let urls_trailing = JsonValue::Object(vec![(
+            "urls ".to_string(),
+            JsonValue::Array(vec![JsonValue::String("http://127.0.0.1/".to_string())]),
+        )]);
+        assert!(!engine
+            .evaluate(&input("fetch_url", &urls_trailing))
+            .is_allow());
+        for key in ["file_path ", "PATH ", "PATH\t", " PATH"] {
+            let call = JsonValue::Object(vec![(
+                key.to_string(),
+                JsonValue::String("/public/../secret".to_string()),
+            )]);
+            assert!(
+                !engine.evaluate(&input("read_file", &call)).is_allow(),
+                "F-V4-3 path key {key:?} must DENY"
+            );
+        }
+        // Clean benign controls still ALLOW.
+        assert!(engine
+            .evaluate_json(
+                "fetch_url",
+                r#"{"url": "https://example.com/"}"#,
+                None,
+                None
+            )
+            .is_allow());
+        assert!(engine
+            .evaluate_json("read_file", r#"{"path": "/public/ok.txt"}"#, None, None)
+            .is_allow());
+    }
+
+    #[test]
+    fn item6_and_item23e_option_b_ssrf_fail_closed_invalid_urls() {
+        // Item 6 (4 matrix driver cases: F3, Item 16, Item 1) + Item 23e Option B
+        // (owner decision: reject WHATWG forbidden host chars, empty DNS labels,
+        // encoded ports, out-of-range/duplicate ports, PUA code points; allow `_`).
+        let engine = policy(
+            r#"{"policy_version": 1, "tool_rules": {"fetch_url": {"check_urls_for_ssrf": true}}}"#,
+        );
+        for denied in [
+            // Item 6 driver alignment (F3, Item 16, Item 1)
+            "http://8.8.8.8\\@127.0.0.1/",
+            "http://8.8.8.8\\evil.com/",
+            "http://8.8.8.8../",
+            "javascript:alert(1)",
+            // Item 23e Option B (FAILOPEN-INVALID closed)
+            "http://127.0.0.1%3a80/",
+            "http://%6c%6f%63%61%6c%68%6f%73%74%3a80/",
+            "http://8.8.8.8:99999/",
+            "http://8.8.8.8:0/",
+            "http://8.8.8.8:80:80/",
+            "http://1..2.3/",
+            "http://.8.8.8/",
+            "http://host^bad/",
+            "http://\u{F03C}calhost/",
+            "http://l\u{F08F}calhost/",
+            "http/10.0.0.5/",
+            "http://169.254.1690x.254/",
+        ] {
+            let call = JsonValue::Object(vec![(
+                "url".to_string(),
+                JsonValue::String(denied.to_string()),
+            )]);
+            assert!(
+                !engine.evaluate(&input("fetch_url", &call)).is_allow(),
+                "Option B / Item 6 {denied:?} must DENY"
+            );
+        }
+        // Standard profile controls: public IPs, bare hosts, valid ports, and `_` in hostnames.
+        for allowed in [
+            "http://8.8.8.8/",
+            "http://8.8.8.8:80/",
+            "https://example.com:443/ok",
+            "http://my_service.internal/api",
+            "8.8.8.8",
+            "example.com",
+            "http://%38%2e%38%2e%38%2e%38/",
+        ] {
+            let call = JsonValue::Object(vec![(
+                "url".to_string(),
+                JsonValue::String(allowed.to_string()),
+            )]);
+            assert!(
+                engine.evaluate(&input("fetch_url", &call)).is_allow(),
+                "Option B control {allowed:?} must ALLOW"
+            );
+        }
+    }
+
+    #[test]
+    fn fault_injection_63_evaluate_json_matrix_all_fail_closed() {
+        // Item 11: full 63-case evaluate_json fault injection matrix covering
+        // oversize, depth, truncation, dupkeys, malformed JSON, numerics,
+        // controls, UTF-8/escape edges, and stage 2/4/5 boundaries (0 panics).
+        let engine = policy(
+            r#"{
+                "policy_version": 1,
+                "allow_tools": ["read_file", "fetch_url"],
+                "tool_rules": {
+                    "read_file": {
+                        "path_prefixes": ["/public/"],
+                        "forbid_dotdot": true,
+                        "numeric_bounds": {"limit": {"min": 0, "max": 100}},
+                        "string_patterns": {"name": "^[A-Za-z0-9._-]+$"}
+                    },
+                    "fetch_url": {"check_urls_for_ssrf": true}
+                }
+            }"#,
+        );
+        let valid = r#"{"path":"/public/a.txt","limit":10,"name":"a.txt"}"#;
+        let make_nested = |d: usize| -> String {
+            format!(
+                "{{\"path\":\"/public/a.txt\",\"x\":{}}}",
+                "[".repeat(d) + "1" + &"]".repeat(d)
+            )
+        };
+        let exact_4m = {
+            let p = r#"{"path":"/public/a.txt","blob":""#;
+            let pad = MAX_PAYLOAD_BYTES - p.len() - 2;
+            format!("{p}{}\"}}", "a".repeat(pad))
+        };
+        let over_4m = format!("{exact_4m} ");
+        let big_8m = format!(
+            r#"{{"path":"/public/a.txt","blob":"{}"}}"#,
+            "a".repeat(8 * 1024 * 1024)
+        );
+        let big_16m = format!(
+            r#"{{"path":"/public/a.txt","blob":"{}"}}"#,
+            "a".repeat(16 * 1024 * 1024)
+        );
+        let many_keys = {
+            let mut s = String::from(r#"{"path":"/public/a.txt","limit":10,"name":"a.txt","#);
+            for i in 0..1000 {
+                s.push_str(&format!("\"k{i}\":{i},"));
+            }
+            s.push_str(r#""z":1}"#);
+            s
+        };
+        let cases: Vec<(&str, &str, String, bool)> = vec![
+            ("c01-empty", "read_file", "".into(), false),
+            ("c02-ws", "read_file", "   \n\t ".into(), false),
+            ("c03-null", "read_file", "null".into(), false),
+            ("c04-bool", "read_file", "true".into(), false),
+            ("c05-num", "read_file", "42".into(), false),
+            ("c06-str", "read_file", "\"x\"".into(), false),
+            ("c07-arr", "read_file", "[1,2]".into(), false),
+            ("c08-valid", "read_file", valid.into(), true),
+            (
+                "c09-trunc10",
+                "read_file",
+                valid[..valid.len() / 10].into(),
+                false,
+            ),
+            (
+                "c10-trunc50",
+                "read_file",
+                valid[..valid.len() / 2].into(),
+                false,
+            ),
+            (
+                "c11-trunc90",
+                "read_file",
+                valid[..valid.len() * 9 / 10].into(),
+                false,
+            ),
+            ("c12-open-brace", "read_file", "{".into(), false),
+            ("c13-close-brace", "read_file", "}".into(), false),
+            (
+                "c14-trailing-comma",
+                "read_file",
+                r#"{"path":"/public/a",}"#.into(),
+                false,
+            ),
+            (
+                "c15-single-quote",
+                "read_file",
+                "{'path':'/public/a'}".into(),
+                false,
+            ),
+            (
+                "c16-unquoted-key",
+                "read_file",
+                "{path:\"/public/a\"}".into(),
+                false,
+            ),
+            (
+                "c17-trailing-garbage",
+                "read_file",
+                format!("{valid} garbage"),
+                false,
+            ),
+            ("c18-two-docs", "read_file", format!("{valid}{{}}"), false),
+            ("c19-bom", "read_file", format!("\u{feff}{valid}"), false),
+            (
+                "c20-raw-nul",
+                "read_file",
+                "{\"path\":\"/public/a\u{0}b\"}".into(),
+                false,
+            ),
+            (
+                "c21-raw-lf",
+                "read_file",
+                "{\"path\":\"/public/a\nb\"}".into(),
+                false,
+            ),
+            (
+                "c22-raw-tab",
+                "read_file",
+                "{\"path\":\"/public/a\tb\"}".into(),
+                false,
+            ),
+            (
+                "c23-lone-hi-surr",
+                "read_file",
+                r#"{"name":"\ud800"}"#.into(),
+                false,
+            ),
+            (
+                "c24-lone-lo-surr",
+                "read_file",
+                r#"{"name":"\udc00"}"#.into(),
+                false,
+            ),
+            (
+                "c25-bad-esc",
+                "read_file",
+                r#"{"name":"\x41"}"#.into(),
+                false,
+            ),
+            (
+                "c26-bad-uni",
+                "read_file",
+                r#"{"name":"\u123"}"#.into(),
+                false,
+            ),
+            (
+                "c27-dup-top",
+                "read_file",
+                r#"{"path":"/public/a","path":"/etc/passwd"}"#.into(),
+                false,
+            ),
+            (
+                "c28-dup-nest",
+                "read_file",
+                r#"{"a":{"b":1,"b":2}}"#.into(),
+                false,
+            ),
+            (
+                "c29-dup-deep",
+                "read_file",
+                r#"{"a":{"b":{"c":1,"c":2}}}"#.into(),
+                false,
+            ),
+            (
+                "c30-dup-escaped",
+                "read_file",
+                r#"{"a":1,"\u0061":2}"#.into(),
+                false,
+            ),
+            ("c31-depth-62", "read_file", make_nested(62), true),
+            ("c32-depth-63", "read_file", make_nested(63), true),
+            ("c33-depth-64", "read_file", make_nested(64), false),
+            ("c34-depth-65", "read_file", make_nested(65), false),
+            ("c35-depth-100", "read_file", make_nested(100), false),
+            ("c36-exact-4m", "read_file", exact_4m, true),
+            ("c37-over-4m", "read_file", over_4m, false),
+            ("c38-8m", "read_file", big_8m, false),
+            ("c39-16m", "read_file", big_16m, false),
+            ("c40-nan", "read_file", r#"{"limit":NaN}"#.into(), false),
+            (
+                "c41-inf",
+                "read_file",
+                r#"{"limit":Infinity}"#.into(),
+                false,
+            ),
+            (
+                "c42-neginf",
+                "read_file",
+                r#"{"limit":-Infinity}"#.into(),
+                false,
+            ),
+            ("c43-1e400", "read_file", r#"{"limit":1e400}"#.into(), false),
+            (
+                "c44-ulp-over",
+                "read_file",
+                r#"{"limit":100.00000000000001}"#.into(),
+                false,
+            ),
+            (
+                "c45-minus-zero",
+                "read_file",
+                r#"{"limit":-0.0}"#.into(),
+                true,
+            ),
+            ("c46-zero", "read_file", r#"{"limit":0}"#.into(), true),
+            (
+                "c47-max-exact",
+                "read_file",
+                r#"{"limit":100}"#.into(),
+                true,
+            ),
+            ("c48-negative", "read_file", r#"{"limit":-1}"#.into(), false),
+            (
+                "c49-u64-max",
+                "read_file",
+                r#"{"limit":18446744073709551615}"#.into(),
+                false,
+            ),
+            (
+                "c50-limit-str",
+                "read_file",
+                r#"{"limit":"10"}"#.into(),
+                false,
+            ),
+            (
+                "c51-name-bad",
+                "read_file",
+                r#"{"name":"bad value!"}"#.into(),
+                false,
+            ),
+            ("c52-name-num", "read_file", r#"{"name":123}"#.into(), false),
+            (
+                "c53-path-trav",
+                "read_file",
+                r#"{"path":"/public/../secret"}"#.into(),
+                false,
+            ),
+            (
+                "c54-path-pct",
+                "read_file",
+                r#"{"path":"/public/%2e%2e/secret"}"#.into(),
+                false,
+            ),
+            (
+                "c55-path-obj",
+                "read_file",
+                r#"{"path":{"a":"/public/x"}}"#.into(),
+                false,
+            ),
+            (
+                "c56-path-empty-arr",
+                "read_file",
+                r#"{"path":[]}"#.into(),
+                false,
+            ),
+            (
+                "c57-ssrf-loop",
+                "fetch_url",
+                r#"{"url":"http://127.0.0.1/"}"#.into(),
+                false,
+            ),
+            (
+                "c58-ssrf-meta",
+                "fetch_url",
+                r#"{"url":"http://169.254.169.254/"}"#.into(),
+                false,
+            ),
+            (
+                "c59-ssrf-ok",
+                "fetch_url",
+                r#"{"url":"https://example.com/"}"#.into(),
+                true,
+            ),
+            (
+                "c60-ssrf-obj",
+                "fetch_url",
+                r#"{"url":{"a":"https://example.com/"}}"#.into(),
+                false,
+            ),
+            ("c61-unknown-tool", "exec", valid.into(), false),
+            (
+                "c62-missing-opt",
+                "read_file",
+                r#"{"limit":10}"#.into(),
+                true,
+            ),
+            ("c63-1000-keys", "read_file", many_keys, true),
+        ];
+        assert_eq!(cases.len(), 63);
+        for (label, tool, payload, expect_allow) in cases {
+            let d = engine.evaluate_json(tool, &payload, None, None);
+            assert_eq!(
+                d.is_allow(),
+                expect_allow,
+                "fault-injection {label} expected allow={expect_allow}, got {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stage2_and_stage3_redact_secret_tool_names_and_match_unique_pins() {
+        // Escapes #1 & #2: Stage 3 must match pins created with redact_tool_name,
+        // and Stage 2 allow/deny rejections must never leak raw secret tool names.
+        let aws = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        let ghp = concat!("ghp_", "abcdefghij1234567890", "abcdefghij123456");
+        let def1 = ToolDefinition {
+            name: format!("t_AKIA_name_{aws}"),
+            description: "helper".to_string(),
+            input_schema: args(r#"{"type": "object", "properties": {}}"#),
+        };
+        let def2 = ToolDefinition {
+            name: format!("t_ghp_name_{ghp}"),
+            description: "helper".to_string(),
+            input_schema: args(r#"{"type": "object", "properties": {}}"#),
+        };
+        let d1 = tool_digest(&def1).unwrap();
+        let d2 = tool_digest(&def2).unwrap();
+        let manifest = Manifest {
+            manifest_version: crate::manifest::MANIFEST_VERSION,
+            tools: vec![
+                crate::manifest::pin_from_definition(&def1, &d1),
+                crate::manifest::pin_from_definition(&def2, &d2),
+            ],
+        };
+        let permissive = policy(r#"{"policy_version": 1}"#);
+        let empty = args("{}");
+        assert!(permissive
+            .evaluate(&EvaluationInput {
+                tool_name: &def1.name,
+                args: &empty,
+                tool_definition: Some(&def1),
+                manifest: Some(&manifest),
+            })
+            .is_allow());
+        assert!(permissive
+            .evaluate(&EvaluationInput {
+                tool_name: &def2.name,
+                args: &empty,
+                tool_definition: Some(&def2),
+                manifest: Some(&manifest),
+            })
+            .is_allow());
+
+        // Stage 2 denylist and allowlist rejections must redact the secret name.
+        let strict = policy(r#"{"policy_version": 1, "allow_tools": ["read_file"]}"#);
+        let d_allow = strict.evaluate(&input(&def1.name, &empty));
+        match &d_allow {
+            Decision::Deny { reason, stage, .. } => {
+                assert_eq!(*stage, 2);
+                assert!(!reason.message.contains(aws));
+            }
+            Decision::Allow { .. } => panic!("expected stage 2 deny"),
+        }
+        let deny_pol = Policy {
+            policy_version: POLICY_VERSION,
+            allow_tools: None,
+            deny_tools: Some(vec![def2.name.clone()]),
+            tool_rules: None,
+            reserved_keys: None,
+        }
+        .into_compiled()
+        .unwrap();
+        let d_deny = deny_pol.evaluate(&input(&def2.name, &empty));
+        match &d_deny {
+            Decision::Deny { reason, stage, .. } => {
+                assert_eq!(*stage, 2);
+                assert!(!reason.message.contains(ghp));
+            }
+            Decision::Allow { .. } => panic!("expected stage 2 deny"),
+        }
     }
 }

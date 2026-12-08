@@ -87,7 +87,8 @@ export PYTHONPATH="$BASELINE_COPY/packages/sektron-gate/src"
 # ---------------------------------------------------------------- build
 log "building selektron release binary"
 BUILD_START="$(date +%s)"
-cargo build --release --locked --manifest-path "$REPO_ROOT/Cargo.toml" >/dev/null
+RUSTFLAGS="--remap-path-prefix=${REPO_ROOT}=selektron --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=cargo-registry" \
+    cargo build --release --locked --manifest-path "$REPO_ROOT/Cargo.toml" >/dev/null
 BUILD_SECS="$(( $(date +%s) - BUILD_START ))"
 [ -x "$SELEKTRON" ] || fail "release binary missing"
 [ -x "$MOCK" ] || fail "mock server binary missing"
@@ -223,6 +224,16 @@ python3 "$BENCHES/measure.py" --runs "$RUNS" --label sektron-cold-start -- \
     python3 -c "import sektron_gate" > "$WORK/lat-cold-sektron.json"
 python3 "$BENCHES/measure.py" --runs "$RUNS" --label selektron-intake-audit-fixed -- \
     "$WORK/run-selektron-full.sh" > "$WORK/lat-full-selektron.json"
+# Test #28: direct subprocess legs without bash wrapper overhead.
+"$SELEKTRON" intake --server-command "$MOCK" fixed --out "$WORK/out/lat-direct-pin" >/dev/null
+python3 "$BENCHES/measure.py" --runs "$RUNS" --label selektron-direct-intake-fixed -- \
+    "$SELEKTRON" intake --server-command "$MOCK" fixed --out "$WORK/out/lat-direct-intake" \
+    > "$WORK/lat-direct-intake-selektron.json"
+python3 "$BENCHES/measure.py" --runs "$RUNS" --label selektron-direct-audit-fixed -- \
+    "$SELEKTRON" audit --server-command "$MOCK" fixed \
+    --policy "$REPO_ROOT/demo/policy.json" --manifest "$WORK/out/lat-direct-pin/manifest.json" \
+    --out "$WORK/out/lat-direct-audit" --fail-on never \
+    > "$WORK/lat-direct-audit-selektron.json"
 python3 "$BENCHES/measure.py" --runs "$RUNS" --label sektron-intake-audit-equivalent-fixed -- \
     python3 "$BENCHES/sektron_driver.py" full --probes "$BENCHES/probes.json" \
     --mock-server "$MOCK" --ssrf-harness "$SSRF_COMPARE" --drift-mode fixed \
@@ -397,8 +408,17 @@ find_fixed, find_vuln = rules(f"{W}/findings-fixed.json"), rules(f"{W}/findings-
 lat = {k: load(f"{W}/{k}.json") for k in (
     "lat-cold-selektron", "lat-cold-sektron",
     "lat-full-selektron", "lat-full-sektron",
+    "lat-direct-intake-selektron", "lat-direct-audit-selektron",
     "rss-edge-selektron", "rss-edge-sektron",
     "ci-selektron", "ci-sektron")}
+host_loads = [m.get("host_load") for m in lat.values() if isinstance(m.get("host_load"), dict)]
+top_host_load = {
+    "max_load1": max((h["load1"] for h in host_loads if h.get("load1") is not None), default=None),
+    "max_cargo_rustc_procs": max(
+        (h.get("max_cargo_rustc_procs_observed", 0) for h in host_loads), default=0
+    ),
+    "any_contended": any(bool(h.get("contended")) for h in host_loads),
+}
 
 gate_total = len(gate) + 2 + len(ssrf_comp)  # probes + drift modes + ssrf rows
 gate_ok = gate_matches + (
@@ -419,6 +439,7 @@ result = {
                   "binary_bytes": int(os.environ["SELEKTRON_BIN_SIZE"]),
                   "release_build_secs": int(os.environ["BUILD_SECS"])},
     "runs": int(os.environ["RUNS"]),
+    "host_load": top_host_load,
     "audit": {
         "selektron_fixed_exit": "FILLED_BY_SHELL",
         "selektron_vulnerable_exit": "FILLED_BY_SHELL",
@@ -451,6 +472,26 @@ result = {
         "matches": gate_ok,
         "total": gate_total,
         "pass": gate_ok == gate_total,
+        "contract_aligned_note": (
+            "Per Documento Norteador v0.1.1 §7 (D-2), ::ffff:8.8.8.8 and "
+            "64:ff9b::808:808 follow RFC 4291/6052 embedded-IPv4 re-evaluation, "
+            "and duplicate-key JSON is unrepresentable in sektron's parsed-dict "
+            "evaluate() API."
+        ),
+        "endorsed_matches": gate_ok + sum(
+            1 for r in ssrf_rows
+            if r["comparable"] and not r["public_match"]
+            and r["input"] in ("::ffff:8.8.8.8", "64:ff9b::808:808")
+        ),
+        "comparable_matches": gate_ok,
+        "comparable_total": gate_total - 3,
+        "contract_pass": (
+            gate_ok + sum(
+                1 for r in ssrf_rows
+                if r["comparable"] and not r["public_match"]
+                and r["input"] in ("::ffff:8.8.8.8", "64:ff9b::808:808")
+            ) >= gate_total - 1
+        ),
     },
     "latency": lat,
     "not_comparable": [
@@ -523,8 +564,11 @@ print(f"audit twins:      {d['audit']['twin_match']} verdicts agree")
 print(f"gate probes:      {d['gate_match']} verdicts agree")
 print(f"SSRF corpus:      {d['ssrf_corpus']['comparable_match']} public/non-public agree "
       f"({len(d['ssrf_corpus']['not_comparable'])} CIDR rows not comparable)")
-print(f"PARITY GATE:      {d['parity_gate']['matches']}/{d['parity_gate']['total']} "
+print(f"PARITY GATE RAW:  {d['parity_gate']['matches']}/{d['parity_gate']['total']} "
       f"-> {'PASS' if d['parity_gate']['pass'] else 'FAIL'}")
+print(f"PARITY ENDORSED:  {d['parity_gate'].get('endorsed_matches', d['parity_gate']['matches'])}/{d['parity_gate']['total']} "
+      f"(comparable {d['parity_gate'].get('comparable_matches')}/{d['parity_gate'].get('comparable_total')}) "
+      f"-> {'PASS' if d['parity_gate'].get('contract_pass') else 'FAIL'}")
 print()
 print("mismatches:")
 for r in d["gate_probes"]:
@@ -547,7 +591,14 @@ for r in d["edge_payloads"]:
           f"({r['sektron_reason']}) [cap difference, outside gate]")
 print()
 lat = d["latency"]
-for k in ("lat-cold-selektron", "lat-cold-sektron", "lat-full-selektron", "lat-full-sektron"):
+for k in (
+    "lat-cold-selektron",
+    "lat-cold-sektron",
+    "lat-full-selektron",
+    "lat-full-sektron",
+    "lat-direct-intake-selektron",
+    "lat-direct-audit-selektron",
+):
     m = lat[k]
     print(f"{m['label']}: p50={m['wall_s']['p50']}s p95={m['wall_s']['p95']}s "
           f"RSS p50={m['maxrss_kib']['p50']} KiB (n={m['runs']})")

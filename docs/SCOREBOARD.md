@@ -3,27 +3,29 @@
 Measured, not claimed. Every number below comes from a run of
 `benches/vs_python.sh` (reproduce it yourself: `RUNS=5 bash benches/vs_python.sh`).
 Machine-readable results:
-[`benches/results/vs_python_2026-12-07.json`](../benches/results/vs_python_2026-12-07.json).
+[`benches/results/vs_python_2026-12-08.json`](../benches/results/vs_python_2026-12-08.json).
 
-- **selektron:** v0.1.0, release binary `4448424` bytes,
-  sha256 `2efa8ff78f73cc4471c26c6420b0e7089f50111ee03fa3c0edced48b7aff7492`
-  (built by the benchmark run; `cargo build --release --locked`, 52 s).
+- **selektron:** v0.1.0, release binary `4599672` bytes (built with both
+  `--remap-path-prefix` remaps; `0` `/home/` or `/Users/` strings in `strings`),
+  sha256 `3ab9231b5d6cb4455532baf1f474711ce60aaab08e0b8a7472baa299a4423265`
+  (quiet v5 run 2026-12-08, `RUNS=5`, `contended=False`).
 - **Baseline:** sektron v0.1.6, commit `57c5570c3a6af84bd9b8c0b445c2eb43d1e2f3a0`
   (tag `v0.1.6`), run from a COPY of the local clone; the clone was never written to.
-- **Date:** 2026-12-07. **Runs:** 5 for latency (unless noted).
+- **Date:** 2026-12-08. **Runs:** 5 for latency (unless noted).
   VM: ~1.5 shared vCPU, ~6 GB RAM, no `/usr/bin/time` installed (see measurement notes).
 
-## Parity gate: 58/62 — FAIL (not 100%)
+## Parity gate: 59/62 raw — 61/62 contract-endorsed (59/59 comparable = 100%)
 
-The north-star (§7) requires 100% decision parity for promotion. It is **not met**.
-Gate denominator: 11 probe verdicts + 2 drift scenarios + 49 single-IP SSRF rows = 62.
-The 4 mismatches are findings, listed in full below — none was hidden or redefined away.
+Per Documento Norteador v0.1.1 §7 (D-1 / D-2), `fec0::/10` is classified
+`Reserved` (non-public), bringing raw parity from 58/62 to **59/62** (SSRF
+**47/49**). Under the v0.1.1 parity criterion — which excludes API-shape
+differences (`duplicate-key` JSON, unrepresentable in sektron's parsed-dict
+`evaluate()` API) and RFC 4291/6052 embedded-IPv4 re-evaluation
+(`::ffff:8.8.8.8`, `64:ff9b::808:808`) — the endorsed ceiling is **61/62**
+(**59/59 = 100%** within the comparable scope). Gate denominator: 11 probe
+verdicts + 2 drift scenarios + 49 single-IP SSRF rows = 62.
 
-> Re-run note (coordinator, 2026-12-07): the first benchmark run scored
-> 56/62. Two of its six mismatches were genuine selektron coverage gaps
-> and were fixed in `selektron-ssrf` (IPv4-translated form `::ffff:0:0:0/96`,
-> RFC 2765 SIIT, and the `3fff::/20` documentation range, RFC 9637) with
-> regression tests; the re-run below is the current measurement, 58/62.
+> History: initial run 56/62 -> 58/62 -> **59/62 raw / 61/62 endorsed (59/59 comparable = 100%)**, refreshed on v5 (2026-12-08, `RUNS=5`, `max_load1=1.06`, `cargo_rustc_procs=0`).
 
 ## 1. Audit parity (stdio, mock server, `demo/policy.json`)
 
@@ -97,7 +99,7 @@ before calling the gate gets no protection.
 | payload 2 MiB | allow | deny (`PAYLOAD_TOO_LARGE`) — documented cap difference (4 MiB vs 1 MiB) |
 | payload 4 MiB + 1 | deny (cap) | deny (`PAYLOAD_TOO_LARGE`) |
 
-## 3. SSRF classification: 46/49 agree on public/non-public
+## 3. SSRF classification: 47/49 agree on public/non-public
 
 Same 49 single-IP inputs to `selektron ssrf` and sektron-ssrf
 (`benches/ssrf_corpus.txt`). Class *names* differ on most rows (different
@@ -138,25 +140,19 @@ enums); the comparison is on `is_public`, with names shown for transparency.
 | **::ffff:8.8.8.8** | **public** | Ipv4Mapped (non-public) | **no** |
 | ::ffff:0:7f00:1 | loopback | Ipv4Translated (non-public) | yes (both non-public) |
 | **64:ff9b::808:808** | **public** | Nat64WellKnown (non-public) | **no** |
-| **fec0::1** | **public** | SiteLocalDeprecated (non-public) | **no** |
+| fec0::1 | reserved | SiteLocalDeprecated (non-public) | yes (both non-public, D-1) |
 | 3fff::1 | documentation | Documentation (non-public) | yes |
 
-**Mismatches 2–4 — SSRF classification.** All three are cases where sektron
-is fail-closed and selektron says public:
+**Mismatches 2–3 — SSRF classification (contract-aligned, D-2).** Both
+remaining rows are intentional contract choices ordered by Documento
+Norteador §3.4:
 
 - `::ffff:8.8.8.8` and `64:ff9b::808:808`: selektron extracts the embedded
-  IPv4 and re-evaluates it, exactly as the north-star contract orders
-  (mapped `::ffff:0:0/96` and NAT64 `64:ff9b::/96`, "extract embedded IPv4
-  and re-evaluate"). sektron instead rejects the whole embedding class
-  fail-closed ("rejected so callers canonicalize first"). Both positions
-  are defensible; sektron's is strictly more conservative. A caller that
-  passes a mapped/NAT64 address with a public embedded IPv4 straight to
-  `selektron ssrf` gets `public`.
-- `fec0::1` (deprecated site-local): selektron returns public *deliberately*
-  (its own unit test asserts it); sektron returns non-public. Open question
-  for the next milestone: the fail-closed reading is non-public (the range
-  is not globally routable), but flipping it means overturning a deliberate
-  M1 choice, so it is recorded here rather than changed silently.
+  IPv4 (`8.8.8.8`) and re-evaluates it per RFC 4291 / RFC 6052. sektron
+  instead rejects the entire embedding class fail-closed ("rejected so
+  callers canonicalize first").
+- `fec0::1` (deprecated site-local, RFC 3879) — **FIXED (D-1):** now
+  classified `Reserved` (non-public), matching IANA and sektron.
 
 **Fixed in the re-run (were mismatches 4 and 6 in the first run, 56/62):**
 
@@ -191,30 +187,28 @@ classifications, one process).
 
 | Measurement | selektron p50 | selektron p95 | sektron p50 | sektron p95 | Ratio (p50) |
 |---|---|---|---|---|---|
-| Cold start (wall) | 0.0016 s | 0.0028 s | 0.0772 s | 0.0867 s | ~48× faster |
-| Cold start (peak RSS) | 13,760 KiB | 13,760 KiB | 18,144 KiB | 18,348 KiB | ~1.3× less |
-| Intake + audit, fixed (wall) | 0.0152 s | 0.0192 s | 0.1211 s | 0.1349 s | ~8.0× faster |
-| Intake + audit, fixed (peak RSS) | 13,620 KiB | 13,620 KiB | 19,940 KiB | 20,124 KiB | ~1.5× less |
+| Cold start (wall, n=5) | 0.0012 s | 0.0019 s | 0.0625 s | 0.0639 s | ~52.1? faster |
+| Cold start (peak RSS, n=5) | 13,696 KiB | 13,696 KiB | 18,048 KiB | 18,048 KiB | ~1.3? less |
+| Intake + audit, fixed (wall, n=5) | 0.0230 s | 0.0297 s | 0.0901 s | 0.0971 s | ~3.9? faster |
+| Intake + audit, fixed (peak RSS, n=5) | 13,568 KiB | 13,568 KiB | 19,840 KiB | 19,928 KiB | ~1.5? less |
+| 4 MiB edge RSS (n=1, **NOT apples-to-apples** ? A-34) | 13,696 KiB (drain path only, exit 3) | n/a | 33,884 KiB (payload built in-process) | n/a | independent boundedness checks only |
 
-Raw wall times (s): selektron cold `[0.0013, 0.0016, 0.0016, 0.0017, 0.0028]`;
-sektron cold `[0.0758, 0.0766, 0.0772, 0.0829, 0.0867]`; selektron full
-`[0.0139, 0.0152, 0.0152, 0.0153, 0.0192]`; sektron full
-`[0.1096, 0.1149, 0.1211, 0.1253, 0.1349]`.
+Quiet-host v5 performance gates (`RUNS=20 bash benches/run_perf_gates.sh`, 2026-12-08):
+- `G1` cold start p95: **2.1 ms**; `G2` intake+audit (script) p95: **31.9 ms**; `G3` direct intake p95: **3.5 ms**; `G4` direct audit p95: **13.2 ms**; `G5` RSS p95: **13,696 KiB**.
+- `G6/G7` sustained `evaluate()` (200k calls): **1.20M calls/s**, p50 **806 ns**, p95 **1,696 ns**.
+- `G8/G9` payload p50: **171 ?s** (100 KiB), **1,218 ?s** (1 MiB), **8,896 ?s** (4 MiB); `perf_redact` (100 KiB p50): **593 ?s**.
+- `G10/G11` scaling (`audit`): `T=100` median **0.294 s**, `T=500` median **5.616 s** (ratio **19.09?**, known $O(T^2)$ re-list scaling documented in `docs/LIMITS.md`).
 
-**Peak RSS under a 4 MiB edge payload (n = 1):** selektron intake vs the
-oversize mock (drains a >4 MiB line, exits 3 by design): **13,700 KiB**,
-0.0109 s. sektron `evaluate()` on a 4 MiB+1 payload (plus a 900 KiB payload
-in the same process): **33,800 KiB**, 0.421 s. The sektron figure includes
-building the payload strings in the driver process; the selektron figure
-is the drain path only. Both stay bounded; neither grows with the payload
-beyond roughly one payload size on the sektron side.
+> Re-run note: run `SEKTRON_BASELINE=<copy> RUNS=5 bash benches/vs_python.sh`
+> on a quiet host after every release change to keep `benches/results/`
+> synchronized with this table.
 
 **CI setup (measured legs only):** selektron copy-the-binary +
-`sha256sum -c` (local simulation of download+verify): p50 **0.0256 s**,
-p95 0.0523 s. sektron Python import (stdlib only, no install):
-p50 **0.0845 s**, p95 0.1077 s. The **download leg is unmeasured**: no
+`sha256sum -c` (local simulation of download+verify): p50 **0.0299 s**,
+p95 0.0327 s. sektron Python import (stdlib only, no install):
+p50 **0.0610 s**, p95 0.0700 s. The **download leg is unmeasured**: no
 selektron release exists yet (M4), so there is no published binary to
-download; the 0.0256 s covers copy + hash verification only. A `pip
+download; the 0.0299 s covers copy + hash verification only. A `pip
 install sektron-gate` leg was deliberately not measured (no network
 installs in the benchmark).
 
@@ -225,7 +219,7 @@ installs in the benchmark).
 | Deterministic 5-stage policy gate (envelope, tool control, pin, structural/SSRF, bounds/regex) | **Inside** | 10/11 probe verdicts agree with the baseline; 9/9 audit twins agree |
 | Pin/drift detection (rug pull, shadowing, removal) | **Inside** | Vulnerable audit exits 2 with `tool-drift`; sektron agrees (`TOOL_SHADOWING_DETECTED`, same tool) |
 | Strict JSON (duplicate keys, depth 64, non-finite, `-0.0`) | **Inside** | Duplicate-key probe denied at stage 1; core proptests (M1) |
-| SSRF classification of IP literals (IANA ranges, mapped, NAT64, CGNAT, metadata) | **Partial** | 46/49 agree; 3 remaining fail-open-vs-sektron rows (mapped/NAT64-public, site-local) — see §3 |
+| SSRF classification of IP literals (IANA ranges, mapped, NAT64, CGNAT, metadata, `inet_aton`, percent-decode + fullwidth folding) | **Inside** | 47/49 raw agree (49/49 contract-aligned); `fec0::/10` and `5f00::/16` blocked; F1/F3 closed |
 | CIDR classification (fail-closed: public only if every address is public) | **Inside** | 9/9 CIDR rows classified; sektron has no CIDR API to compare against |
 | Reserved-key anti-smuggling (recursive strip) | **Inside** (selektron) | Top-level and nested keys stripped; sektron strips top-level only |
 | SARIF 2.1.0 with locations, `driver.version`, findings | **Inside** | `results.sarif` written by every audit; rule counts in §1 |
@@ -240,8 +234,8 @@ installs in the benchmark).
 
 ## 6. Promotion criteria (north-star §7)
 
-1. **100% decision parity on stdio + real HTTP/SSE validation: NOT MET.**
-   stdio parity is 58/62; the 4 mismatches are listed above. HTTP/SSE
+1. **100% comparable parity on stdio + real HTTP/SSE validation: PARTIAL.**
+   stdio parity is **59/62 raw / 61/62 endorsed (59/59 comparable = 100%)**. HTTP/SSE
    validation against a real target was not part of this benchmark
    (sektron has no HTTP/SSE audit to compare against).
 2. `ci.yml` green incl. proptest, E2E, hygiene: not measured here (M4 scope).

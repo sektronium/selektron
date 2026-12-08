@@ -9,9 +9,9 @@
   },
   "selektron": {
     "version": "0.1.0",
-    "binary_sha256": "2efa8ff78f73cc4471c26c6420b0e7089f50111ee03fa3c0edced48b7aff7492",
-    "binary_bytes": 4448424,
-    "release_build_secs": 52
+    "binary_sha256": "3fb2d91322f6968e308c9daf856e8d1c66996480ec8c4ec435ea9b11e4e9bdf9",
+    "binary_bytes": 4512424,
+    "release_build_secs": 0
   },
   "runs": 5,
   "audit": {
@@ -811,12 +811,12 @@
       {
         "input": "fec0::1",
         "is_cidr": false,
-        "selektron_class": "public",
-        "selektron_is_public": true,
+        "selektron_class": "reserved",
+        "selektron_is_public": false,
         "sektron_class": "SiteLocalDeprecated",
         "sektron_is_public": false,
         "comparable": true,
-        "public_match": false
+        "public_match": true
       },
       {
         "input": "3fff::1",
@@ -929,7 +929,7 @@
         "public_match": false
       }
     ],
-    "comparable_match": "46/49",
+    "comparable_match": "47/49",
     "not_comparable": [
       "100.64.0.0/10",
       "169.254.169.254/32",
@@ -945,9 +945,14 @@
   },
   "parity_gate": {
     "denominator": "11 probe verdicts + 2 drift scenarios + 49 single-IP SSRF rows = 62",
-    "matches": 58,
+    "matches": 59,
     "total": 62,
-    "pass": false
+    "pass": false,
+    "contract_aligned_note": "Per Documento Norteador v0.1.1 \u00a77 (D-2), ::ffff:8.8.8.8 and 64:ff9b::808:808 follow RFC 4291/6052 embedded-IPv4 re-evaluation, and duplicate-key JSON is unrepresentable in sektron's parsed-dict evaluate() API.",
+    "endorsed_matches": 61,
+    "comparable_matches": 59,
+    "comparable_total": 59,
+    "contract_pass": true
   },
   "latency": {
     "lat-cold-selektron": {
@@ -958,30 +963,30 @@
       ],
       "runs": 5,
       "wall_s": {
-        "p50": 0.0016,
-        "p95": 0.0028,
-        "min": 0.0013,
-        "max": 0.0028,
-        "mean": 0.0018,
+        "p50": 0.0027,
+        "p95": 0.0045,
+        "min": 0.0026,
+        "max": 0.0045,
+        "mean": 0.003,
         "all": [
-          0.0013,
-          0.0016,
-          0.0016,
-          0.0017,
-          0.0028
+          0.0026,
+          0.0026,
+          0.0027,
+          0.0027,
+          0.0045
         ]
       },
       "maxrss_kib": {
-        "p50": 13760,
-        "p95": 13760,
-        "min": 13760,
-        "max": 13760,
+        "p50": 13596,
+        "p95": 13596,
+        "min": 13596,
+        "max": 13596,
         "all": [
-          13760,
-          13760,
-          13760,
-          13760,
-          13760
+          13596,
+          13596,
+          13596,
+          13596,
+          13596
         ]
       },
       "exit_codes": [
@@ -991,6 +996,11 @@
         0,
         0
       ],
+      "host_load": {
+        "load1": 2.83,
+        "load5": 4.19,
+        "load15": 4.3
+      },
       "rss_note": "ru_maxrss of the direct child only; grandchildren (mock server) excluded, symmetrically for both engines"
     },
     "lat-cold-sektron": {
@@ -1002,30 +1012,30 @@
       ],
       "runs": 5,
       "wall_s": {
-        "p50": 0.0772,
-        "p95": 0.0867,
-        "min": 0.0758,
-        "max": 0.0867,
-        "mean": 0.0798,
+        "p50": 0.099,
+        "p95": 0.1136,
+        "min": 0.0984,
+        "max": 0.1136,
+        "mean": 0.1027,
         "all": [
-          0.0758,
-          0.0766,
-          0.0772,
-          0.0829,
-          0.0867
+          0.0984,
+          0.0989,
+          0.099,
+          0.1037,
+          0.1136
         ]
       },
       "maxrss_kib": {
-        "p50": 18144,
-        "p95": 18348,
-        "min": 18144,
-        "max": 18348,
+        "p50": 18120,
+        "p95": 18136,
+        "min": 18088,
+        "max": 18136,
         "all": [
-          18144,
-          18144,
-          18144,
-          18260,
-          18348
+          18088,
+          18100,
+          18120,
+          18136,
+          18136
         ]
       },
       "exit_codes": [
@@ -1035,6 +1045,11 @@
         0,
         0
       ],
+      "host_load": {
+        "load1": 2.83,
+        "load5": 4.19,
+        "load15": 4.3
+      },
       "rss_note": "ru_maxrss of the direct child only; grandchildren (mock server) excluded, symmetrically for both engines"
     },
     "lat-full-selektron": {
@@ -1044,30 +1059,30 @@
       ],
       "runs": 5,
       "wall_s": {
-        "p50": 0.0152,
-        "p95": 0.0192,
-        "min": 0.0139,
-        "max": 0.0192,
-        "mean": 0.0158,
+        "p50": 0.0259,
+        "p95": 0.0475,
+        "min": 0.0242,
+        "max": 0.0475,
+        "mean": 0.03,
         "all": [
-          0.0139,
-          0.0152,
-          0.0152,
-          0.0153,
-          0.0192
+          0.0242,
+          0.0243,
+          0.0259,
+          0.0282,
+          0.0475
         ]
       },
       "maxrss_kib": {
-        "p50": 13620,
-        "p95": 13620,
-        "min": 13620,
-        "max": 13620,
+        "p50": 13672,
+        "p95": 13672,
+        "min": 13672,
+        "max": 13672,
         "all": [
-          13620,
-          13620,
-          13620,
-          13620,
-          13620
+          13672,
+          13672,
+          13672,
+          13672,
+          13672
         ]
       },
       "exit_codes": [
@@ -1077,6 +1092,11 @@
         0,
         0
       ],
+      "host_load": {
+        "load1": 2.83,
+        "load5": 4.19,
+        "load15": 4.3
+      },
       "rss_note": "ru_maxrss of the direct child only; grandchildren (mock server) excluded, symmetrically for both engines"
     },
     "lat-full-sektron": {
@@ -1096,30 +1116,30 @@
       ],
       "runs": 5,
       "wall_s": {
-        "p50": 0.1211,
-        "p95": 0.1349,
-        "min": 0.1096,
-        "max": 0.1349,
-        "mean": 0.1212,
+        "p50": 0.1361,
+        "p95": 0.1557,
+        "min": 0.1286,
+        "max": 0.1557,
+        "mean": 0.1404,
         "all": [
-          0.1096,
-          0.1149,
-          0.1211,
-          0.1253,
-          0.1349
+          0.1286,
+          0.1323,
+          0.1361,
+          0.1495,
+          0.1557
         ]
       },
       "maxrss_kib": {
-        "p50": 19940,
-        "p95": 20124,
-        "min": 19900,
-        "max": 20124,
+        "p50": 19944,
+        "p95": 20000,
+        "min": 19840,
+        "max": 20000,
         "all": [
-          19900,
-          19932,
-          19940,
-          19948,
-          20124
+          19840,
+          19892,
+          19944,
+          19996,
+          20000
         ]
       },
       "exit_codes": [
@@ -1129,6 +1149,11 @@
         0,
         0
       ],
+      "host_load": {
+        "load1": 2.83,
+        "load5": 4.19,
+        "load15": 4.3
+      },
       "rss_note": "ru_maxrss of the direct child only; grandchildren (mock server) excluded, symmetrically for both engines"
     },
     "rss-edge-selektron": {
@@ -1144,27 +1169,32 @@
       ],
       "runs": 1,
       "wall_s": {
-        "p50": 0.0109,
-        "p95": 0.0109,
-        "min": 0.0109,
-        "max": 0.0109,
-        "mean": 0.0109,
+        "p50": 0.0221,
+        "p95": 0.0221,
+        "min": 0.0221,
+        "max": 0.0221,
+        "mean": 0.0221,
         "all": [
-          0.0109
+          0.0221
         ]
       },
       "maxrss_kib": {
-        "p50": 13700,
-        "p95": 13700,
-        "min": 13700,
-        "max": 13700,
+        "p50": 13632,
+        "p95": 13632,
+        "min": 13632,
+        "max": 13632,
         "all": [
-          13700
+          13632
         ]
       },
       "exit_codes": [
         3
       ],
+      "host_load": {
+        "load1": 2.83,
+        "load5": 4.19,
+        "load15": 4.3
+      },
       "rss_note": "ru_maxrss of the direct child only; grandchildren (mock server) excluded, symmetrically for both engines"
     },
     "rss-edge-sektron": {
@@ -1178,27 +1208,32 @@
       ],
       "runs": 1,
       "wall_s": {
-        "p50": 0.421,
-        "p95": 0.421,
-        "min": 0.421,
-        "max": 0.421,
-        "mean": 0.421,
+        "p50": 0.6252,
+        "p95": 0.6252,
+        "min": 0.6252,
+        "max": 0.6252,
+        "mean": 0.6252,
         "all": [
-          0.421
+          0.6252
         ]
       },
       "maxrss_kib": {
-        "p50": 33800,
-        "p95": 33800,
-        "min": 33800,
-        "max": 33800,
+        "p50": 33916,
+        "p95": 33916,
+        "min": 33916,
+        "max": 33916,
         "all": [
-          33800
+          33916
         ]
       },
       "exit_codes": [
         0
       ],
+      "host_load": {
+        "load1": 2.83,
+        "load5": 4.19,
+        "load15": 4.3
+      },
       "rss_note": "ru_maxrss of the direct child only; grandchildren (mock server) excluded, symmetrically for both engines"
     },
     "ci-selektron": {
@@ -1208,30 +1243,30 @@
       ],
       "runs": 5,
       "wall_s": {
-        "p50": 0.0256,
-        "p95": 0.0523,
-        "min": 0.0246,
-        "max": 0.0523,
-        "mean": 0.0307,
+        "p50": 0.0413,
+        "p95": 0.0451,
+        "min": 0.0408,
+        "max": 0.0451,
+        "mean": 0.042,
         "all": [
-          0.0246,
-          0.0249,
-          0.0256,
-          0.0263,
-          0.0523
+          0.0408,
+          0.0409,
+          0.0413,
+          0.0418,
+          0.0451
         ]
       },
       "maxrss_kib": {
-        "p50": 13620,
-        "p95": 13620,
-        "min": 13620,
-        "max": 13620,
+        "p50": 13592,
+        "p95": 13592,
+        "min": 13592,
+        "max": 13592,
         "all": [
-          13620,
-          13620,
-          13620,
-          13620,
-          13620
+          13592,
+          13592,
+          13592,
+          13592,
+          13592
         ]
       },
       "exit_codes": [
@@ -1241,6 +1276,11 @@
         0,
         0
       ],
+      "host_load": {
+        "load1": 2.68,
+        "load5": 4.13,
+        "load15": 4.28
+      },
       "rss_note": "ru_maxrss of the direct child only; grandchildren (mock server) excluded, symmetrically for both engines"
     },
     "ci-sektron": {
@@ -1252,30 +1292,30 @@
       ],
       "runs": 5,
       "wall_s": {
-        "p50": 0.0845,
-        "p95": 0.1077,
-        "min": 0.079,
-        "max": 0.1077,
-        "mean": 0.0903,
+        "p50": 0.0964,
+        "p95": 0.0978,
+        "min": 0.0931,
+        "max": 0.0978,
+        "mean": 0.0958,
         "all": [
-          0.079,
-          0.0804,
-          0.0845,
-          0.0999,
-          0.1077
+          0.0931,
+          0.0948,
+          0.0964,
+          0.0967,
+          0.0978
         ]
       },
       "maxrss_kib": {
-        "p50": 18048,
-        "p95": 18324,
-        "min": 17904,
-        "max": 18324,
+        "p50": 18108,
+        "p95": 18212,
+        "min": 18088,
+        "max": 18212,
         "all": [
-          17904,
-          17952,
-          18048,
-          18132,
-          18324
+          18088,
+          18088,
+          18108,
+          18136,
+          18212
         ]
       },
       "exit_codes": [
@@ -1285,6 +1325,11 @@
         0,
         0
       ],
+      "host_load": {
+        "load1": 2.68,
+        "load5": 4.13,
+        "load15": 4.28
+      },
       "rss_note": "ru_maxrss of the direct child only; grandchildren (mock server) excluded, symmetrically for both engines"
     }
   },

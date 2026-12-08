@@ -24,11 +24,12 @@
 
 use crate::error::{CoreError, JsonError};
 use crate::MAX_JSON_DEPTH;
-use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fmt;
 
 /// A JSON value. Object key order is insertion order as parsed; use
@@ -138,12 +139,20 @@ impl Serialize for JsonValue {
     }
 }
 
-impl<'de> Deserialize<'de> for JsonValue {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+struct DepthSeed {
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for DepthSeed {
+    type Value = JsonValue;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: Deserializer<'de>,
     {
-        struct ValueVisitor;
+        struct ValueVisitor {
+            depth: usize,
+        }
 
         impl<'de> Visitor<'de> for ValueVisitor {
             type Value = JsonValue;
@@ -194,15 +203,20 @@ impl<'de> Deserialize<'de> for JsonValue {
             where
                 D: Deserializer<'de>,
             {
-                Deserialize::deserialize(deserializer)
+                DepthSeed { depth: self.depth }.deserialize(deserializer)
             }
 
             fn visit_seq<A>(self, mut seq: A) -> Result<JsonValue, A::Error>
             where
                 A: SeqAccess<'de>,
             {
+                if self.depth + 1 > MAX_JSON_DEPTH {
+                    return Err(A::Error::custom("JSON nesting exceeds the maximum depth"));
+                }
                 let mut items = Vec::new();
-                while let Some(item) = seq.next_element()? {
+                while let Some(item) = seq.next_element_seed(DepthSeed {
+                    depth: self.depth + 1,
+                })? {
                     items.push(item);
                 }
                 Ok(JsonValue::Array(items))
@@ -212,24 +226,36 @@ impl<'de> Deserialize<'de> for JsonValue {
             where
                 A: MapAccess<'de>,
             {
+                if self.depth + 1 > MAX_JSON_DEPTH {
+                    return Err(A::Error::custom("JSON nesting exceeds the maximum depth"));
+                }
                 let mut entries: Vec<(String, JsonValue)> = Vec::new();
-                while let Some((key, value)) = map.next_entry::<String, JsonValue>()? {
-                    if entries.iter().any(|(k, _)| *k == key) {
+                let mut seen: HashSet<String> = HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
                         return Err(A::Error::custom(format!(
                             "duplicate key {key:?} in the same JSON object"
                         )));
                     }
+                    let value = map.next_value_seed(DepthSeed {
+                        depth: self.depth + 1,
+                    })?;
                     entries.push((key, value));
                 }
                 Ok(JsonValue::Object(entries))
             }
         }
 
-        let value = deserializer.deserialize_any(ValueVisitor)?;
-        if value.depth() > MAX_JSON_DEPTH {
-            return Err(D::Error::custom("JSON nesting exceeds the maximum depth"));
-        }
-        Ok(value)
+        deserializer.deserialize_any(ValueVisitor { depth: self.depth })
+    }
+}
+
+impl<'de> Deserialize<'de> for JsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        DepthSeed { depth: 0 }.deserialize(deserializer)
     }
 }
 
@@ -755,6 +781,7 @@ impl<'a> Parser<'a> {
         // self.pos is at '{'.
         self.pos += 1;
         let mut entries: Vec<(String, JsonValue)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -769,7 +796,7 @@ impl<'a> Parser<'a> {
                 });
             }
             let key = self.parse_string()?;
-            if entries.iter().any(|(k, _)| *k == key) {
+            if !seen.insert(key.clone()) {
                 return Err(JsonError::DuplicateKey { key });
             }
             self.skip_ws();
@@ -991,5 +1018,28 @@ mod tests {
         ] {
             let _ = parse_strict_bytes(bytes);
         }
+    }
+
+    #[test]
+    fn large_object_duplicate_detection_is_linear_and_serde_enforces_depth() {
+        let mut big = String::from("{");
+        for i in 0..5000 {
+            if i > 0 {
+                big.push(',');
+            }
+            big.push_str(&format!("\"k{i}\":{i}"));
+        }
+        big.push('}');
+        assert!(parse_strict(&big).unwrap().is_object());
+        let mut big_dup = big[..big.len() - 1].to_string();
+        big_dup.push_str(",\"k0\":9}");
+        assert!(matches!(
+            parse_strict(&big_dup),
+            Err(CoreError::Json(JsonError::DuplicateKey { .. }))
+        ));
+        let nested_64 = "[".repeat(64) + &"]".repeat(64);
+        assert!(serde_json::from_str::<JsonValue>(&nested_64).is_ok());
+        let nested_65 = "[".repeat(65) + &"]".repeat(65);
+        assert!(serde_json::from_str::<JsonValue>(&nested_65).is_err());
     }
 }

@@ -29,8 +29,8 @@
 | M3 Benchmark & Paridade | **Parcial — portão de paridade NÃO atingido** | **58/62** (não 100%); latência/RSS medidos e reproduzíveis |
 | M4 GitHub & Release | **Completo no que é verificável localmente** | YAML + pins verificados; nenhum workflow jamais rodou (precisa de repo no GitHub) |
 
-**Total:** 15.333 linhas em arquivos de texto rastreados (59 arquivos no commit
-inicial, sem `target/`). Binário release: 4.448.424 bytes,
+**Total (commit inicial 41a146f):** 17.282 linhas via `wc -l` nos 59 arquivos
+rastreados (16.053 excluindo `Cargo.lock` com 1.229 linhas; ver achado A-14). Binário release: 4.448.424 bytes,
 sha256 `2efa8ff78f73cc4471c26c6420b0e7089f50111ee03fa3c0edced48b7aff7492`.
 
 ## M1 — Fundação & Core (completo)
@@ -38,7 +38,7 @@ sha256 `2efa8ff78f73cc4471c26c6420b0e7089f50111ee03fa3c0edced48b7aff7492`.
 **Construído:**
 - Scaffold do workspace: `Cargo.toml` (3 membros, `resolver = "2"`,
   versão 0.1.0, `publish = false`), `[profile.release] lto = true,
-  strip = true, panic = "abort"`, `Cargo.lock` commitado (67 pacotes),
+  strip = true, panic = "abort"`, `Cargo.lock` commitado (138 pacotes via `grep -c '^\[\[package\]\]' Cargo.lock`; A-14),
   `.cargo/config.toml` (ver desvio §4.1), placeholder de `selektron-cli`
   (substituído no M2).
 - `selektron-ssrf` (1.124 linhas): `#![no_std]`, `#![forbid(unsafe_code)]`,
@@ -95,8 +95,8 @@ sha256 `2efa8ff78f73cc4471c26c6420b0e7089f50111ee03fa3c0edced48b7aff7492`.
   (comutatividade/associatividade/idempotência/monotonicidade de `compose`
   via 13 chamadas de sonda; invariância de digest à ordem das chaves;
   totalidade fail-closed sobre bytes/strings arbitrários, zero panics).
-- `grep -rn "unsafe" crates/` — só 4 ocorrências: 3×
-  `#![forbid(unsafe_code)]` + 1 comentário.
+- `grep -rn "unsafe" crates/` — 5 ocorrências: 4×
+  `#![forbid(unsafe_code)]` (ssrf, core, cli, mock_stdio_server) + 1 comentário (A-14).
 - `cargo tree -p selektron-ssrf` — só ele mesmo; compila com `#![no_std]`.
 
 **Bugs que os testes pegaram (corrigidos no código, nunca na expectativa):**
@@ -175,7 +175,7 @@ sem fallback para native-tls), `serde`, `serde_json`):
   o gera, como o workflow faz.
 - E2E (`crates/selektron-cli/tests/e2e.rs`, 875 linhas): **17 testes** —
   stdio vulnerável (saída 2 + `tool-drift` em findings.json e SARIF) /
-  fixo (saída 0, tudo ALLOW) / **controle negativo obrigatório**
+  fixo com política mínima sem regras (saída 0, tudo ALLOW; com `demo/policy.json` sai 1 com 5 findings, ver §M3) / **controle negativo obrigatório**
   (política permissiva: sonda de travessia ALLOW + enviada, zero
   findings; política estrita: mesma sonda DENY + finding — o teste falha
   se a permissiva algum dia negar) / stdio oversize → 3 / intake
@@ -444,7 +444,7 @@ corrigiu 3 defeitos reais, todos com prova antes/depois:
 | `cargo clippy --workspace --all-targets --offline -- -D warnings` | limpo, 0 erros |
 | `cargo test --workspace --offline` | **84/84** (CLI unit 10, E2E 17, core lib 28, `policy_integration` 4, `properties` 10, ssrf 15) |
 | `PROPTEST_CASES=256 cargo test -p selektron-core --test properties` | **10/10 × 256 = 2.560 casos** |
-| `grep -rn "unsafe" crates/` | só os 3 `#![forbid(unsafe_code)]` + 1 comentário |
+| `grep -rn "unsafe" crates/` | 4 `#![forbid(unsafe_code)]` + 1 comentário (zero `unsafe` nu; A-14) |
 | `cargo tree -p selektron-ssrf` | só ele mesmo (0 deps, `#![no_std]`) |
 | `cargo build --release --locked --offline --bin selektron --bin selektron-mock-server` (com os 2 remaps) | OK; binário 4.448.424 bytes |
 | `strings target/release/selektron \| grep -c "/home/"` / `"/Users/"` / checkout path | **0 / 0 / 0** |
@@ -506,5 +506,5 @@ corrigiu 3 defeitos reais, todos com prova antes/depois:
   `results/vs_python_2026-12-07.json`).
 - `docs/` (`SCOREBOARD.md`, `LIMITS.md`), `demo/` (`policy.json`,
   `README.md`), `.github/` (7 arquivos).
-- Linhas totais: 15.333 (Rust + TOML + MD + YAML + shell + Python +
-  JSON + TXT, sem `target/`).
+- Linhas totais (commit inicial 41a146f, via `wc -l` nos 59 arquivos): 17.282
+  (16.053 excluindo `Cargo.lock` com 1.229 linhas; A-14).

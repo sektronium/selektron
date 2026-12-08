@@ -556,6 +556,51 @@ fn is_high_entropy_token(token: &str) -> bool {
     false
 }
 
+/// F-V5-4: a *fragment* of a known-prefix key — a contiguous alphanumeric
+/// run starting with `AKIA`/`ASIA` (case-insensitive) at a token boundary,
+/// at least [`AWS_FRAGMENT_MIN_LEN`] chars long — is redacted even when it
+/// is shorter than a full key. A 13-char first half (`AKIAIOSFODNN7`) does
+/// not authenticate on its own, but combined with the second half found in
+/// another field it helps rebuild the key, so it must not pass verbatim.
+///
+/// Threshold rationale: the 4-char prefix alone (`AKIA`, `ASIA`) and the
+/// short words built on it (`ASIAN`, `ASIANS`) are not identifying and stay
+/// untouched; any continuation of >= 4 chars (total >= 8) off a known
+/// provider prefix is treated as a key fragment. No digit is required in
+/// the fragment: the first 12 chars of the example key
+/// (`AKIAIOSFODNN`, no digit) must redact too. Separators are NOT consumed
+/// here — a separated fragment (`AKIA IOSFODNN7`, `AKIA-1234`) is out of
+/// scope (accepted limit, documented in the fragment test): the full key
+/// with separators is already covered by [`match_aws_key_at`], and
+/// consuming separators would redact benign prose such as `ASIA 2026`.
+/// Over-redaction risk is confined to single alphanumeric tokens >= 8
+/// chars starting with `ASIA` (e.g. a glued region word like
+/// `ASIAPACIFIC`); that is fail-closed and accepted.
+const AWS_FRAGMENT_MIN_LEN: usize = 8;
+
+fn match_aws_fragment_at(bytes: &[u8], i: usize) -> Option<usize> {
+    let rest = &bytes[i..];
+    if rest.len() < AWS_FRAGMENT_MIN_LEN {
+        return None;
+    }
+    let prefix = &rest[..4];
+    if !(prefix.eq_ignore_ascii_case(b"AKIA") || prefix.eq_ignore_ascii_case(b"ASIA")) {
+        return None;
+    }
+    if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut end = 4;
+    while end < rest.len() && rest[end].is_ascii_alphanumeric() {
+        end += 1;
+    }
+    if end >= AWS_FRAGMENT_MIN_LEN {
+        Some(end)
+    } else {
+        None
+    }
+}
+
 /// Match an AWS access key ID (`AKIA` or `ASIA`, case-insensitive), tolerating
 /// optional `-`, `_`, `.`, `:`, `/`, or space separators (up to 4) and a 19-char
 /// minimum floor (SEC-RED-2c / WAVE-RED-2 / F-V4-4).
@@ -688,10 +733,14 @@ fn match_secret_at(bytes: &[u8], i: usize) -> Option<(usize, &'static str)> {
             return Some((len, "pem-private-key"));
         }
     }
-    // 2. AWS access key: AKIA/ASIA (case-insensitive, optional separators, >=19 chars).
+    // 2. AWS access key: AKIA/ASIA (case-insensitive, optional separators, >=19 chars),
+    // or a known-prefix fragment >= 8 chars (F-V5-4).
     if matches!(b0, b'A' | b'a') {
         if let Some(len) = match_aws_key_at(bytes, i) {
             return Some((len, "AKIA"));
+        }
+        if let Some(len) = match_aws_fragment_at(bytes, i) {
+            return Some((len, "AKIA-fragment"));
         }
     }
     // 3. Prefixed provider tokens (bucketed by first two bytes for O(1) miss).
@@ -794,7 +843,8 @@ fn find_secret_value_kind(text: &str) -> Option<&'static str> {
     None
 }
 
-/// Replace any secret-shaped token (AWS `AKIA`/`ASIA`, GitHub `github_pat_`/`ghp_`,
+/// Replace any secret-shaped token (AWS `AKIA`/`ASIA` full keys and
+/// known-prefix fragments of 8+ chars (F-V5-4), GitHub `github_pat_`/`ghp_`,
 /// PyPI `pypi-`, `sk-`, Slack `xox*`, GitLab `glpat-`, Square `sq0*`, PEM private-key
 /// blocks/lines, or high-entropy mixed/hex/lowercase tokens) inside `text` with
 /// `[REDACTED]` (F-W2-1 / F-W2-2 / WAVE-RED-2 / SEC-RED-2a..2c / F-V4-4).
@@ -1292,6 +1342,63 @@ mod tests {
         for benign in ["Asia 2026 conference", "Asia is a continent", "asia/tokyo"] {
             assert_eq!(redact_secrets(benign), benign);
         }
+    }
+
+    #[test]
+    fn fv5_4_akia_asia_fragments_redacted_with_threshold() {
+        // F-V5-4: the 13-char first half of an AKIA key leaked verbatim in the
+        // fresh wave. Threshold: a contiguous alphanumeric run starting with
+        // AKIA/ASIA (case-insensitive) at a token boundary redacts from
+        // 8 chars (prefix + >= 4); the bare prefix and short words stay.
+        let fragment = concat!("AKIA", "IOSFODNN7"); // 13 chars, the leaked fragment
+        assert_eq!(fragment.len(), 13);
+        assert_eq!(redact_secrets(fragment), "[REDACTED]");
+        assert_eq!(
+            redact_secrets(&format!("first half {fragment} here")),
+            "first half [REDACTED] here"
+        );
+        // ASIA prefix, same rule; and the 12-char no-digit first half.
+        assert_eq!(redact_secrets(concat!("ASIA", "IOSFODNN7")), "[REDACTED]");
+        assert_eq!(redact_secrets(concat!("AKIA", "IOSFODNN")), "[REDACTED]");
+        // Threshold boundary: 7 chars stay, 8 chars redact.
+        assert_eq!(redact_secrets("AKIA123"), "AKIA123");
+        assert_eq!(redact_secrets("AKIA1234"), "[REDACTED]");
+        assert_eq!(redact_secrets("ASIA1234"), "[REDACTED]");
+        // Case-insensitive prefix.
+        assert_eq!(redact_secrets("akiaIOSFODNN7"), "[REDACTED]");
+        // Benign controls: bare prefix, short words, and prose stay untouched.
+        for benign in [
+            "AKIA",
+            "ASIA",
+            "ASIAN",
+            "ASIANS",
+            "akia",
+            "The AKIA prefix is documented.",
+            "Asia 2026 conference",
+            "asia/tokyo",
+        ] {
+            assert_eq!(
+                redact_secrets(benign),
+                benign,
+                "false positive on {benign:?}"
+            );
+        }
+        // Accepted limit (documented, not fixed): a fragment split by a
+        // separator has no contiguous >= 8-char prefixed run, so it passes.
+        // The full key with separators is still caught by the >= 19 rule.
+        assert_eq!(redact_secrets("AKIA IOSFODNN7"), "AKIA IOSFODNN7");
+        assert_eq!(redact_secrets("AKIA-1234"), "AKIA-1234");
+        // A fragment-bearing tool name pins redacted and stays unique.
+        let pinned = redact_tool_name("t_AKIAIOSFODNN7");
+        assert!(
+            !pinned.contains("AKIAIOSFODNN7"),
+            "fragment leaked in pin: {pinned}"
+        );
+        assert!(
+            pinned.starts_with("t_[REDACTED]:"),
+            "unexpected pin: {pinned}"
+        );
+        assert_eq!(redact_tool_name(&pinned), pinned);
     }
 
     #[test]

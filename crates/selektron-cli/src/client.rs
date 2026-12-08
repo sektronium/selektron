@@ -9,7 +9,8 @@
 use std::collections::HashSet;
 
 use selektron_core::{
-    json_to_serde, redact_tool_name, JsonValue, ToolDefinition, MCP_PROTOCOL_VERSIONS, VERSION,
+    json_to_serde, redact_secrets, redact_tool_name, JsonValue, ToolDefinition,
+    MCP_PROTOCOL_VERSIONS, VERSION,
 };
 
 use crate::errors::CliError;
@@ -58,9 +59,18 @@ impl McpClient {
         });
         let request_json = serde_json::to_string(&request)
             .map_err(|e| CliError::transport(format!("serializing {method} request: {e}")))?;
+        // F-V5-3: the server's own words come back in transport errors
+        // (JSON-RPC error messages, stderr snippets in timeout/EOF errors,
+        // malformed-response diagnostics). Redact them here — the single
+        // choke point for every `tools/list`, `tools/call`, `resources/list`
+        // and `initialize` failure — before the message can reach stderr
+        // via `main`'s `eprintln!("selektron: {err}")`. The diagnostic
+        // shape survives (`JSON-RPC error -32000: ...`, `-32601` for method
+        // not found, which `is_rpc_method_not_found` still matches); only
+        // secret-shaped tokens become `[REDACTED]`.
         self.transport
             .request(id, &request_json)
-            .map_err(CliError::from_transport)
+            .map_err(|err| CliError::transport(redact_secrets(&err.to_string())))
     }
 
     fn notify(&mut self, method: &str) {
@@ -228,8 +238,12 @@ impl McpClient {
                     .unwrap_or("")
                     .to_string();
                 if !seen_uris.insert(uri.clone()) {
+                    // F-V5-3 (same class): a resource URI comes from the
+                    // server and may embed a secret; redact before the
+                    // message can reach stderr.
+                    let safe_uri = redact_secrets(&uri);
                     return Err(CliError::transport(format!(
-                        "duplicate resource uri {uri:?} in resources/list pagination"
+                        "duplicate resource uri {safe_uri:?} in resources/list pagination"
                     )));
                 }
                 resources.push(ResourceInfo { uri, name });
@@ -269,7 +283,9 @@ impl McpClient {
 
 impl From<TransportError> for CliError {
     fn from(err: TransportError) -> Self {
-        CliError::from_transport(err)
+        // Same redaction as `McpClient::call` (F-V5-3): no `?`-converted
+        // transport error may carry a server-supplied secret to stderr.
+        CliError::transport(redact_secrets(&err.to_string()))
     }
 }
 
@@ -334,6 +350,117 @@ mod tests {
         assert!(
             !err2.to_string().contains(aws),
             "Escape #5 leaked secret in duplicate-name error: {err2}"
+        );
+    }
+
+    /// A transport that always fails with a server-supplied JSON-RPC error.
+    struct RpcErrorTransport {
+        code: i64,
+        message: String,
+    }
+
+    impl McpTransport for RpcErrorTransport {
+        fn request(&mut self, _id: u64, _request_json: &str) -> Result<JsonValue, TransportError> {
+            Err(TransportError::Rpc {
+                code: self.code,
+                message: self.message.clone(),
+            })
+        }
+
+        fn notify(&mut self, _notification_json: &str) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn transport_error_messages_redact_server_supplied_secrets() {
+        // F-V5-3 (E5a/E5c): a server JSON-RPC error naming a secret-bearing
+        // tool must not reach stderr verbatim. The client is the choke
+        // point: the message is redacted before it becomes a CliError.
+        let aws = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        let raw_name = format!("t_AKIA_name_{aws}");
+
+        // E5a shape: tools/list fails with the secret tool name in the message.
+        let mut c1 = McpClient::new(Box::new(RpcErrorTransport {
+            code: -32000,
+            message: format!("list failed for tool {raw_name}: boom"),
+        }));
+        let err1 = c1.list_tools().unwrap_err();
+        assert_eq!(err1.exit_code(), selektron_core::EXIT_TRANSPORT);
+        let msg1 = err1.to_string();
+        assert!(
+            !msg1.contains(aws),
+            "E5a leaked the key in the list error: {msg1}"
+        );
+        assert!(
+            !msg1.contains(&raw_name),
+            "E5a leaked the raw tool name in the list error: {msg1}"
+        );
+        assert!(
+            msg1.contains("JSON-RPC error -32000"),
+            "diagnostic shape lost in the list error: {msg1}"
+        );
+        assert!(
+            msg1.contains("[REDACTED]"),
+            "nothing was redacted in the list error: {msg1}"
+        );
+
+        // E5c shape: tools/call fails with the secret tool name in the message.
+        let mut c2 = McpClient::new(Box::new(RpcErrorTransport {
+            code: -32000,
+            message: format!("call failed for tool {raw_name}: secret {aws} inside"),
+        }));
+        let args = parse_strict(r#"{}"#).unwrap();
+        let err2 = c2.call_tool(&raw_name, &args).unwrap_err();
+        assert_eq!(err2.exit_code(), selektron_core::EXIT_TRANSPORT);
+        let msg2 = err2.to_string();
+        assert!(
+            !msg2.contains(aws),
+            "E5c leaked the key in the call error: {msg2}"
+        );
+        assert!(
+            !msg2.contains(&raw_name),
+            "E5c leaked the raw tool name in the call error: {msg2}"
+        );
+        assert!(
+            msg2.contains("[REDACTED]"),
+            "nothing was redacted in the call error: {msg2}"
+        );
+    }
+
+    #[test]
+    fn rpc_method_not_found_still_detected_after_redaction() {
+        // The -32601 marker that list_resources relies on must survive
+        // redaction of the transport error message.
+        let mut client = McpClient::new(Box::new(RpcErrorTransport {
+            code: -32601,
+            message: "method not found".to_string(),
+        }));
+        let resources = client.list_resources().unwrap();
+        assert!(resources.is_empty());
+    }
+
+    #[test]
+    fn duplicate_resource_uri_error_redacts_secrets() {
+        // F-V5-3, same class: a resource URI comes from the server and may
+        // embed a secret; the duplicate-uri error must not echo it.
+        let aws = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        let uri = format!("file:///public/{aws}");
+        let payload = parse_strict(&format!(
+            r#"{{"resources": [
+                {{"uri": "{uri}", "name": "a"}},
+                {{"uri": "{uri}", "name": "b"}}
+            ]}}"#
+        ))
+        .unwrap();
+        let mut client = McpClient::new(Box::new(StubTransport { response: payload }));
+        let err = client.list_resources().unwrap_err();
+        assert_eq!(err.exit_code(), selektron_core::EXIT_TRANSPORT);
+        assert!(
+            !err.to_string().contains(aws),
+            "duplicate resource uri leaked the secret: {err}"
         );
     }
 }

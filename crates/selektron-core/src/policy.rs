@@ -198,6 +198,17 @@ fn looks_like_path_value(s: &str) -> bool {
     s.starts_with('/') || s.starts_with('\\') || path_traversal_reason(s).is_some()
 }
 
+/// A policy tool-name entry matches a live tool when it equals the raw
+/// name or the tool's secret-redacted pin form (F-V5-2). The pin form is
+/// deterministic and unique per raw name (`redact_tool_name` appends an
+/// 8-hex tag), so matching it cannot collide with another tool. The bare
+/// legacy `[REDACTED]` form is deliberately NOT matched: it is shared by
+/// every secret-bearing tool, so one allowlist entry written with it
+/// would admit them all.
+fn policy_name_matches(entry: &str, tool_name: &str, redacted_name: &str) -> bool {
+    entry == tool_name || entry == redacted_name
+}
+
 /// Maximum allowed array index in a deep selector (prevents OOM allocation
 /// when probing or traversing selectors such as `items[999999999].n`, N-06).
 pub const MAX_SELECTOR_INDEX: usize = 1024;
@@ -981,9 +992,17 @@ impl CompiledPolicy {
         }
 
         // Stage 2: tool allowlist/denylist (denylist wins).
+        // F-V5-2: a policy entry matches the raw name OR the redacted pin
+        // form (`redact_tool_name`), which is the only name the operator
+        // sees in the manifest. Matching only the raw name silently
+        // fail-opens deny/tool_rules written with the pin and fail-closes
+        // allowlists written with it.
+        let safe_name = redact_tool_name(input.tool_name);
         if let Some(deny) = &self.policy.deny_tools {
-            if deny.iter().any(|t| t == input.tool_name) {
-                let safe_name = redact_tool_name(input.tool_name);
+            if deny
+                .iter()
+                .any(|t| policy_name_matches(t, input.tool_name, &safe_name))
+            {
                 return self.deny(
                     DenyKind::ToolDenied,
                     format!("tool {:?} is on the denylist", safe_name),
@@ -993,8 +1012,10 @@ impl CompiledPolicy {
             }
         }
         if let Some(allow) = &self.policy.allow_tools {
-            if !allow.iter().any(|t| t == input.tool_name) {
-                let safe_name = redact_tool_name(input.tool_name);
+            if !allow
+                .iter()
+                .any(|t| policy_name_matches(t, input.tool_name, &safe_name))
+            {
                 return self.deny(
                     DenyKind::ToolNotAllowed,
                     format!("tool {:?} is not on the allowlist", safe_name),
@@ -1058,16 +1079,26 @@ impl CompiledPolicy {
         }
 
         // Stages 4–5: per-tool argument rules.
-        if let Some(rule) = self
-            .policy
-            .tool_rules
-            .as_ref()
-            .and_then(|rules| rules.get(input.tool_name))
-        {
+        // F-V5-2: the rule is looked up by the raw name first, then by the
+        // redacted pin form. When both exist they BOTH apply (union of
+        // restrictions), so a stricter redacted rule can never be silently
+        // shadowed by a raw one, preserving compose monotonicity.
+        let mut matched_rules: Vec<(&str, &ToolRule)> = Vec::new();
+        if let Some(rules) = &self.policy.tool_rules {
+            if let Some(rule) = rules.get(input.tool_name) {
+                matched_rules.push((input.tool_name, rule));
+            }
+            if safe_name != input.tool_name {
+                if let Some(rule) = rules.get(&safe_name) {
+                    matched_rules.push((safe_name.as_str(), rule));
+                }
+            }
+        }
+        for (rule_key, rule) in matched_rules {
             if let Some(decision) = self.check_stage4(rule, input, &digest) {
                 return decision;
             }
-            if let Some(decision) = self.check_stage5(rule, input, &digest) {
+            if let Some(decision) = self.check_stage5(rule_key, rule, input, &digest) {
                 return decision;
             }
         }
@@ -1164,7 +1195,8 @@ impl CompiledPolicy {
                     let mut checked_leaf = false;
                     if (has_path_rule && path_key) || exact_path {
                         checked_leaf = true;
-                        if let Some(decision) = self.check_path_field(rule, &selector, val, digest)
+                        if let Some(decision) =
+                            self.check_path_field(rule, has_path_rule, &selector, val, digest)
                         {
                             return Some(decision);
                         }
@@ -1178,16 +1210,39 @@ impl CompiledPolicy {
                     // Item 3 (F-V4-2): cross-class stage-4 validation preserving
                     // Policy::compose monotonicity (each check depends only on its
                     // own rule flag).
+                    // F-V4-2 residual: each cross-class branch also runs the
+                    // OTHER value-kind check when the tool lacks that kind's
+                    // own flag — otherwise a loopback URL under a URL key
+                    // passes a read-only policy (no SSRF flag) and a
+                    // traversal under a path key passes a fetch-only policy
+                    // (no path flag). The value-shape guards inside
+                    // `check_cross_class_*` keep benign values of the other
+                    // kind allowed (a path under a URL key, a public URL
+                    // under a path key), so this only closes the bypass.
                     if has_path_rule && !path_key && !exact_path && url_key {
                         if let Some(decision) =
                             self.check_cross_class_path(rule, &selector, val, digest)
                         {
                             return Some(decision);
                         }
+                        if !has_ssrf_rule {
+                            if let Some(decision) =
+                                self.check_cross_class_url(&selector, val, digest)
+                            {
+                                return Some(decision);
+                            }
+                        }
                     }
                     if has_ssrf_rule && !url_key && path_key {
                         if let Some(decision) = self.check_cross_class_url(&selector, val, digest) {
                             return Some(decision);
+                        }
+                        if !has_path_rule {
+                            if let Some(decision) =
+                                self.check_cross_class_path(rule, &selector, val, digest)
+                            {
+                                return Some(decision);
+                            }
                         }
                     }
                     if !checked_leaf {
@@ -1221,8 +1276,12 @@ impl CompiledPolicy {
         digest: &Option<String>,
     ) -> Option<Decision> {
         match value {
+            // F-V4-2 residual: traversal is enforced unconditionally here.
+            // This check runs under a path rule (where the flags already
+            // enforce it) and via the cross-class URL branch's complement
+            // under a fetch-only policy (where no flag would).
             JsonValue::String(s) if looks_like_path_value(s) => {
-                self.check_path_str(rule, selector, s, digest)
+                self.check_path_str(rule, true, selector, s, digest)
             }
             JsonValue::Array(items) => {
                 for (index, item) in items.iter().enumerate() {
@@ -1284,23 +1343,38 @@ impl CompiledPolicy {
     /// Check a `path` field value (string, or non-empty array of strings).
     /// Objects, empty arrays, arrays of objects and non-string scalars are
     /// denied fail-closed with `DenyKind::InvalidType` (F2).
+    ///
+    /// `enforce_traversal` is true when the same-class path check ran
+    /// under a path rule, and when called from the cross-class path check
+    /// (F-V4-2 residual): there traversal is denied even if the rule
+    /// configures no path flag of its own, so a traversal under a path key
+    /// cannot pass a fetch-only policy. It is false only for the exact
+    /// `"path"` key under a rule with no path flag at all, preserving the
+    /// previous inert behavior there.
     fn check_path_field(
         &self,
         rule: &ToolRule,
+        enforce_traversal: bool,
         selector: &str,
         value: &JsonValue,
         digest: &Option<String>,
     ) -> Option<Decision> {
         match value {
-            JsonValue::String(path) => self.check_path_str(rule, selector, path, digest),
+            JsonValue::String(path) => {
+                self.check_path_str(rule, enforce_traversal, selector, path, digest)
+            }
             JsonValue::Array(items) if !items.is_empty() => {
                 for (index, item) in items.iter().enumerate() {
                     let elem_sel = format!("{selector}[{index}]");
                     match item {
                         JsonValue::String(path) => {
-                            if let Some(decision) =
-                                self.check_path_str(rule, &elem_sel, path, digest)
-                            {
+                            if let Some(decision) = self.check_path_str(
+                                rule,
+                                enforce_traversal,
+                                &elem_sel,
+                                path,
+                                digest,
+                            ) {
                                 return Some(decision);
                             }
                         }
@@ -1328,13 +1402,21 @@ impl CompiledPolicy {
     fn check_path_str(
         &self,
         rule: &ToolRule,
+        enforce_traversal: bool,
         selector: &str,
         path: &str,
         digest: &Option<String>,
     ) -> Option<Decision> {
         // A-02 / PDF §3.1: traversal protection is unconditional whenever
         // `path_prefixes` is configured, as well as when `forbid_dotdot` is true.
-        if rule.forbid_dotdot.unwrap_or(false) || rule.path_prefixes.is_some() {
+        // F-V4-2 residual: it is also unconditional when the cross-class
+        // path check runs under a fetch-only policy (`enforce_traversal`):
+        // a traversal under a path key must not pass just because that
+        // policy configures no path rule of its own. Prefix confinement
+        // still needs explicit `path_prefixes` — there is no prefix to
+        // enforce without one.
+        if rule.forbid_dotdot.unwrap_or(false) || rule.path_prefixes.is_some() || enforce_traversal
+        {
             if let Some(reason) = path_traversal_reason(path) {
                 return Some(self.deny(
                     DenyKind::PathTraversal,
@@ -1491,8 +1573,13 @@ impl CompiledPolicy {
         None
     }
 
+    /// Check stage 5 (numeric bounds + regex patterns) for the rule found
+    /// under `rule_key` — the key the rule was stored under in the policy,
+    /// which is also the key its regexes were compiled under, so a rule
+    /// matched by its redacted pin form (F-V5-2) finds its patterns.
     fn check_stage5(
         &self,
+        rule_key: &str,
         rule: &ToolRule,
         input: &EvaluationInput<'_>,
         digest: &Option<String>,
@@ -1531,7 +1618,7 @@ impl CompiledPolicy {
                 match select(input.args, selector) {
                     None => continue,
                     Some(JsonValue::String(text)) => {
-                        let key = (input.tool_name.to_string(), selector.clone());
+                        let key = (rule_key.to_string(), selector.clone());
                         match self.regexes.get(&key) {
                             Some(regex) if regex.is_match(text) => {}
                             _ => {

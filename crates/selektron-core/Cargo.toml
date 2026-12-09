@@ -2,6 +2,7 @@
 name = "selektron-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 description = "Five-stage MCP policy engine: strict JSON, RFC 8785 canonicalization, pin/drift, audit findings, SARIF 2.1.0"

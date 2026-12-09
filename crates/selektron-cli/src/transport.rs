@@ -23,6 +23,7 @@ use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::ToSocketAddrs;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -98,31 +99,50 @@ fn read_line_capped<R: BufRead>(
     reader: &mut R,
     limit: usize,
 ) -> Result<Option<String>, TransportError> {
-    let mut buf = String::new();
+    let mut drain_buf = Vec::new();
+    read_line_capped_hint(reader, limit, 0, &mut drain_buf)
+}
+
+/// Byte-based capped line reader (V12-STAB + V12-PERF): reads raw bytes up to
+/// `limit + 1` before UTF-8 validation so an over-limit frame split mid-UTF-8
+/// code point still drains cleanly to `\n` and returns `TransportError::Oversize`
+/// with the stream synchronized. Reuses `drain_buf` and pre-sizes from `hint_cap`.
+fn read_line_capped_hint<R: BufRead>(
+    reader: &mut R,
+    limit: usize,
+    hint_cap: usize,
+    drain_buf: &mut Vec<u8>,
+) -> Result<Option<String>, TransportError> {
+    let mut raw = Vec::with_capacity(hint_cap.min(512 * 1024));
     let n = reader
         .by_ref()
         .take((limit + 1) as u64)
-        .read_line(&mut buf)
+        .read_until(b'\n', &mut raw)
         .map_err(|e| io_err("reading line", e))?;
     if n == 0 {
         return Ok(None);
     }
-    if buf.len() > limit && !buf.ends_with('\n') {
-        drain_to_next_line(reader)?;
+    if raw.len() > limit && !raw.ends_with(b"\n") {
+        drain_to_next_line_with_buf(reader, drain_buf)?;
         return Err(TransportError::Oversize { limit });
     }
-    Ok(Some(buf))
+    String::from_utf8(raw)
+        .map(Some)
+        .map_err(|e| io_err("reading line", e))
 }
 
-/// Drain the rest of an over-limit line in a fixed buffer, up to the next
-/// `\n` or EOF. Never allocates proportionally to the discarded input.
-fn drain_to_next_line<R: BufRead>(reader: &mut R) -> Result<(), TransportError> {
+/// Drain the rest of an over-limit line in a fixed reused buffer, up to the
+/// next `\n` or EOF. Never allocates proportionally to the discarded input.
+fn drain_to_next_line_with_buf<R: BufRead>(
+    reader: &mut R,
+    chunk: &mut Vec<u8>,
+) -> Result<(), TransportError> {
     loop {
-        let mut chunk = Vec::new();
+        chunk.clear();
         let n = reader
             .by_ref()
             .take(DISCARD_BUF_BYTES as u64)
-            .read_until(b'\n', &mut chunk)
+            .read_until(b'\n', chunk)
             .map_err(|e| io_err("draining over-limit line", e))?;
         if n == 0 || chunk.ends_with(b"\n") {
             return Ok(());
@@ -276,8 +296,32 @@ impl<R: Read> SseParser<R> {
 /// correlating the response by `id`. `notify` sends a notification
 /// (no `id`, no response expected). `close` performs a best-effort clean
 /// termination; dropping the transport always terminates the peer.
+/// Result of [`McpTransport::request_cached_result`]: either an exact
+/// byte-for-byte hit against a previously strictly-parsed `"result"` payload
+/// (zero re-parsing, mathematically identical to full `parse_strict`), or a
+/// freshly parsed `JsonValue` with its optional raw `"result"` bytes (V8-PERF).
+pub enum CachedRpcResult {
+    Unchanged,
+    Parsed {
+        result: JsonValue,
+        raw_result: Option<Vec<u8>>,
+    },
+}
+
 pub trait McpTransport {
     fn request(&mut self, id: u64, request_json: &str) -> Result<JsonValue, TransportError>;
+    fn request_cached_result(
+        &mut self,
+        id: u64,
+        request_json: &str,
+        _expected_raw_result: Option<&[u8]>,
+    ) -> Result<CachedRpcResult, TransportError> {
+        let result = self.request(id, request_json)?;
+        Ok(CachedRpcResult::Parsed {
+            result,
+            raw_result: None,
+        })
+    }
     fn notify(&mut self, notification_json: &str) -> Result<(), TransportError>;
     fn close(&mut self);
 }
@@ -313,8 +357,13 @@ pub fn connect(
         }
         ServerSource::Url(url) => {
             let parsed = parse_url(url)?;
-            check_http_target(&parsed)?;
-            Ok(Box::new(HttpTransport::new(url.clone(), headers)?))
+            let pinned = resolve_and_pin_http_target(&parsed)?;
+            Ok(Box::new(HttpTransport::with_pinned_timeout(
+                url.clone(),
+                headers,
+                READ_TIMEOUT,
+                pinned,
+            )?))
         }
     }
 }
@@ -445,9 +494,41 @@ fn parse_port(text: &str, url: &str) -> Result<u16, TransportError> {
 /// operator chose it explicitly); a DNS name is denied if it resolves to
 /// any non-public address (DNS rebinding / `localhost` included), or if
 /// it resolves to nothing.
-pub fn check_http_target(url: &ParsedUrl) -> Result<(), TransportError> {
-    if url.host.parse::<std::net::IpAddr>().is_ok() {
-        return Ok(()); // explicit IP literal: the operator's choice
+/// Pinned DNS resolver for `ureq::AgentBuilder` (V14-SEC): returns the exact
+/// `SocketAddr` list already validated by [`resolve_and_pin_http_target`],
+/// eliminating the DNS-rebinding TOCTOU window between SSRF validation and
+/// TCP socket connection. Any unexpected `netloc` fails closed.
+#[derive(Debug, Clone)]
+pub(crate) struct PinnedResolver {
+    expected_netloc: String,
+    addrs: Vec<std::net::SocketAddr>,
+}
+
+impl ureq::Resolver for PinnedResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        if netloc.eq_ignore_ascii_case(&self.expected_netloc) {
+            Ok(self.addrs.clone())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("DNS pinning blocked unexpected target {netloc:?}"),
+            ))
+        }
+    }
+}
+
+/// Resolve and SSRF-validate an HTTP target once, returning a [`PinnedResolver`]
+/// bound to the exact validated `SocketAddr`s (V14-SEC).
+pub(crate) fn resolve_and_pin_http_target(
+    url: &ParsedUrl,
+) -> Result<PinnedResolver, TransportError> {
+    let expected_netloc = format!("{}:{}", url.formatted_host(), url.port);
+    if let Ok(ip) = url.host.parse::<std::net::IpAddr>() {
+        // Explicit IP literal: operator's choice; pin directly to that socket addr.
+        return Ok(PinnedResolver {
+            expected_netloc,
+            addrs: vec![std::net::SocketAddr::new(ip, url.port)],
+        });
     }
     let addrs: Vec<std::net::SocketAddr> = (url.host.as_str(), url.port)
         .to_socket_addrs()
@@ -470,7 +551,15 @@ pub fn check_http_target(url: &ParsedUrl) -> Result<(), TransportError> {
             )));
         }
     }
-    Ok(())
+    Ok(PinnedResolver {
+        expected_netloc,
+        addrs,
+    })
+}
+
+#[cfg(test)]
+pub fn check_http_target(url: &ParsedUrl) -> Result<(), TransportError> {
+    resolve_and_pin_http_target(url).map(|_| ())
 }
 
 /// Resolve a possibly-relative endpoint URL against a base URL, and check
@@ -490,9 +579,11 @@ fn resolve_endpoint(base: &ParsedUrl, endpoint: &str) -> Result<String, Transpor
             "endpoint {endpoint:?} uses a protocol-relative authority"
         )));
     }
-    let lower = endpoint.to_ascii_lowercase();
+    let eb = endpoint.as_bytes();
+    let is_http = (eb.len() >= 7 && eb[..7].eq_ignore_ascii_case(b"http://"))
+        || (eb.len() >= 8 && eb[..8].eq_ignore_ascii_case(b"https://"));
     let host_fmt = base.formatted_host();
-    let absolute = if lower.starts_with("http://") || lower.starts_with("https://") {
+    let absolute = if is_http {
         endpoint.to_string()
     } else if endpoint.contains("://") {
         return Err(protocol(format!(
@@ -535,6 +626,7 @@ pub struct StdioTransport {
     stdout_rx: Receiver<Result<Option<String>, TransportError>>,
     read_timeout: Duration,
     stderr_text: Arc<Mutex<String>>,
+    write_buf: Vec<u8>,
 }
 
 /// Truncate `text` to at most `max_bytes` without ever splitting a
@@ -579,9 +671,16 @@ impl StdioTransport {
             .ok_or_else(|| protocol("stdio child has no stderr"))?;
         let (tx, stdout_rx) = mpsc::sync_channel::<Result<Option<String>, TransportError>>(16);
         std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
+            // V8+V12-PERF: 256 KiB BufReader + adaptive pre-sized frame buffer + reused drain buffer.
+            let mut reader = BufReader::with_capacity(256 * 1024, stdout);
+            let mut hint_cap = 0usize;
+            let mut drain_buf = Vec::new();
             loop {
-                let item = read_line_capped(&mut reader, MAX_PAYLOAD_BYTES);
+                let item =
+                    read_line_capped_hint(&mut reader, MAX_PAYLOAD_BYTES, hint_cap, &mut drain_buf);
+                if let Ok(Some(ref line)) = item {
+                    hint_cap = line.len().min(512 * 1024);
+                }
                 let stop = matches!(item, Ok(None))
                     || matches!(item, Err(ref e) if !matches!(e, TransportError::Oversize { .. }));
                 if tx.send(item).is_err() || stop {
@@ -616,6 +715,7 @@ impl StdioTransport {
             stdout_rx,
             read_timeout,
             stderr_text,
+            write_buf: Vec::with_capacity(256),
         })
     }
 
@@ -637,27 +737,30 @@ impl StdioTransport {
         let Some(stdin) = self.stdin.as_mut() else {
             return Err(protocol("stdio child stdin is closed"));
         };
+        self.write_buf.clear();
+        self.write_buf.reserve(line.len() + 1);
+        self.write_buf.extend_from_slice(line.as_bytes());
+        self.write_buf.push(b'\n');
         stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| stdin.write_all(b"\n"))
+            .write_all(&self.write_buf)
             .and_then(|()| stdin.flush())
             .map_err(|e| io_err("writing to stdio server", e))
     }
-}
 
-impl Drop for StdioTransport {
-    fn drop(&mut self) {
-        // Close stdin first (EOF for the child), then guarantee termination.
-        drop(self.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl McpTransport for StdioTransport {
-    fn request(&mut self, id: u64, request_json: &str) -> Result<JsonValue, TransportError> {
+    fn request_inner(
+        &mut self,
+        id: u64,
+        request_json: &str,
+        expected_raw_result: Option<&[u8]>,
+        capture_raw_result: bool,
+    ) -> Result<CachedRpcResult, TransportError> {
         self.send_line(request_json)?;
-        let expected = JsonValue::Number(id as f64);
+        let expected_id_val = JsonValue::Number(id as f64);
+        let exact_prefix = if expected_raw_result.is_some() || capture_raw_result {
+            Some(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":"))
+        } else {
+            None
+        };
         let deadline = Instant::now() + self.read_timeout;
         let mut discarded = 0usize;
         loop {
@@ -694,7 +797,27 @@ impl McpTransport for StdioTransport {
                     self.stderr_snippet()
                 ))
             })?;
-            let value = parse_strict(line.trim_end())
+            let trimmed = line.trim_end();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // V8-PERF exact-bytes snapshot verification: byte-for-byte memcmp
+            // against an already strictly-parsed `"result"` slice (zero hash
+            // collision risk; any 1-byte mutation falls through to parse_strict).
+            if let (Some(expected_bytes), Some(prefix)) =
+                (expected_raw_result, exact_prefix.as_deref())
+            {
+                let tb = trimmed.as_bytes();
+                let pb = prefix.as_bytes();
+                if tb.len() == pb.len() + expected_bytes.len() + 1
+                    && tb.starts_with(pb)
+                    && tb.ends_with(b"}")
+                    && &tb[pb.len()..tb.len() - 1] == expected_bytes
+                {
+                    return Ok(CachedRpcResult::Unchanged);
+                }
+            }
+            let value = parse_strict(trimmed)
                 .map_err(|e| protocol(format!("stdio server sent invalid JSON: {e}")))?;
             let obj = match &value {
                 JsonValue::Object(_) => &value,
@@ -704,16 +827,27 @@ impl McpTransport for StdioTransport {
             };
             match obj.get("id") {
                 None => {
-                    // Notification (has `method`, no `id`): discard.
                     discarded += 1;
                 }
-                Some(got) if got != &expected => {
-                    // Response for another id (async notification with an
-                    // id, or a stale response): discard on exact mismatch.
+                Some(got) if got != &expected_id_val => {
                     discarded += 1;
                 }
                 Some(_) => {
-                    return json_rpc_result(&value);
+                    let raw_result = if capture_raw_result {
+                        exact_prefix.as_deref().and_then(|prefix| {
+                            let tb = trimmed.as_bytes();
+                            let pb = prefix.as_bytes();
+                            if tb.len() > pb.len() + 1 && tb.starts_with(pb) && tb.ends_with(b"}") {
+                                Some(tb[pb.len()..tb.len() - 1].to_vec())
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let result = json_rpc_result(value)?;
+                    return Ok(CachedRpcResult::Parsed { result, raw_result });
                 }
             }
             if discarded > MAX_DISCARDED_HEARTBEATS {
@@ -722,6 +856,33 @@ impl McpTransport for StdioTransport {
                 )));
             }
         }
+    }
+}
+
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        // Close stdin first (EOF for the child), then guarantee termination.
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl McpTransport for StdioTransport {
+    fn request(&mut self, id: u64, request_json: &str) -> Result<JsonValue, TransportError> {
+        match self.request_inner(id, request_json, None, false)? {
+            CachedRpcResult::Parsed { result, .. } => Ok(result),
+            CachedRpcResult::Unchanged => Err(protocol("unexpected unchanged cache hit")),
+        }
+    }
+
+    fn request_cached_result(
+        &mut self,
+        id: u64,
+        request_json: &str,
+        expected_raw_result: Option<&[u8]>,
+    ) -> Result<CachedRpcResult, TransportError> {
+        self.request_inner(id, request_json, expected_raw_result, true)
     }
 
     fn notify(&mut self, notification_json: &str) -> Result<(), TransportError> {
@@ -735,28 +896,31 @@ impl McpTransport for StdioTransport {
     }
 }
 
-/// Extract the `result` of a JSON-RPC response object, or turn its
-/// `error` object into [`TransportError::Rpc`].
-fn json_rpc_result(value: &JsonValue) -> Result<JsonValue, TransportError> {
-    if let Some(err) = value.get("error") {
-        let code = err
-            .get("code")
-            .and_then(JsonValue::as_f64)
-            .map(|n| n as i64)
-            .unwrap_or(0);
-        let message = err
-            .get("message")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("unknown error")
-            .to_string();
-        return Err(TransportError::Rpc { code, message });
+/// Extract the `result` of a JSON-RPC response object by MOVE (zero deep-clone,
+/// V8-PERF), or turn its `error` object into [`TransportError::Rpc`].
+fn json_rpc_result(value: JsonValue) -> Result<JsonValue, TransportError> {
+    let JsonValue::Object(entries) = value else {
+        return Err(protocol("JSON-RPC response is not an object"));
+    };
+    let mut found_result: Option<JsonValue> = None;
+    for (k, v) in entries {
+        if k == "error" {
+            let code = v
+                .get("code")
+                .and_then(JsonValue::as_f64)
+                .map(|n| n as i64)
+                .unwrap_or(0);
+            let message = v
+                .get("message")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("unknown error")
+                .to_string();
+            return Err(TransportError::Rpc { code, message });
+        } else if k == "result" {
+            found_result = Some(v);
+        }
     }
-    match value.get("result") {
-        Some(result) => Ok(result.clone()),
-        None => Err(protocol(
-            "JSON-RPC response has neither `result` nor `error`",
-        )),
-    }
+    found_result.ok_or_else(|| protocol("JSON-RPC response has neither `result` nor `error`"))
 }
 
 /// Check a response id against the expected numeric id.
@@ -770,11 +934,28 @@ fn id_matches(value: &JsonValue, expected: u64) -> bool {
 // HTTP transports
 // ---------------------------------------------------------------------------
 
-fn build_agent() -> ureq::Agent {
+/// Agent for single HTTP request/response cycles (Streamable POST and Legacy
+/// POST). Configures `.timeout(read_timeout)` so a slow-headers or slow-body
+/// drip server cannot defeat `SO_RCVTIMEO` (W4-HIGH-1 R1).
+fn build_post_agent(read_timeout: Duration, pinned: PinnedResolver) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .redirects(0) // never follow redirects; a 3xx is an error below
-        .timeout_connect(CONNECT_TIMEOUT)
-        .timeout_read(READ_TIMEOUT)
+        .resolver(pinned)
+        .timeout_connect(CONNECT_TIMEOUT.min(read_timeout))
+        .timeout_read(read_timeout)
+        .timeout(read_timeout)
+        .build()
+}
+
+/// Agent for long-lived Legacy SSE GET streams: keeps the stream open across
+/// multiple requests while each individual wait enforces an absolute deadline
+/// via [`SseChannel::next_event_before`] (W3-HIGH-1 R2).
+fn build_sse_agent(read_timeout: Duration, pinned: PinnedResolver) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .resolver(pinned)
+        .timeout_connect(CONNECT_TIMEOUT.min(read_timeout))
+        .timeout_read(read_timeout)
         .build()
 }
 
@@ -794,19 +975,84 @@ fn ureq_err(context: &str, err: ureq::Error) -> TransportError {
     }
 }
 
-fn read_capped_body_bytes(response: ureq::Response) -> Result<Vec<u8>, TransportError> {
-    let mut body = Vec::new();
-    response
-        .into_reader()
-        .take((MAX_PAYLOAD_BYTES + 1) as u64)
-        .read_to_end(&mut body)
-        .map_err(|e| io_err("reading HTTP response body", e))?;
-    if body.len() > MAX_PAYLOAD_BYTES {
-        return Err(TransportError::Oversize {
-            limit: MAX_PAYLOAD_BYTES,
-        });
+/// Hard upper bound on concurrent background HTTP/SSE reader threads (V9-STAB):
+/// prevents unbounded thread accumulation if repeated requests time out against
+/// a slow/hostile server. Fail-closed when saturated.
+const MAX_INFLIGHT_READERS: usize = 64;
+static INFLIGHT_READERS: AtomicUsize = AtomicUsize::new(0);
+
+struct InflightReaderGuard;
+
+impl InflightReaderGuard {
+    fn try_acquire() -> Result<Self, TransportError> {
+        let mut cur = INFLIGHT_READERS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_INFLIGHT_READERS {
+                return Err(protocol(format!(
+                    "concurrent transport reader limit ({MAX_INFLIGHT_READERS}) exceeded"
+                )));
+            }
+            match INFLIGHT_READERS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(Self),
+                Err(actual) => cur = actual,
+            }
+        }
     }
-    Ok(body)
+}
+
+impl Drop for InflightReaderGuard {
+    fn drop(&mut self) {
+        INFLIGHT_READERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Read an HTTP response body capped by BOTH `MAX_PAYLOAD_BYTES` and an
+/// absolute wall-clock `deadline` (W4-HIGH-1 R1 + V9-STAB bounded reader cap).
+fn read_capped_body_bytes_before(
+    response: ureq::Response,
+    deadline: Instant,
+    timeout_label: Duration,
+) -> Result<Vec<u8>, TransportError> {
+    let guard = InflightReaderGuard::try_acquire()?;
+    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, TransportError>>(1);
+    std::thread::spawn(move || {
+        let _guard = guard;
+        let mut body = Vec::new();
+        let res = match response
+            .into_reader()
+            .take((MAX_PAYLOAD_BYTES + 1) as u64)
+            .read_to_end(&mut body)
+        {
+            Err(e) => Err(io_err("reading HTTP response body", e)),
+            Ok(_) if body.len() > MAX_PAYLOAD_BYTES => Err(TransportError::Oversize {
+                limit: MAX_PAYLOAD_BYTES,
+            }),
+            Ok(_) => Ok(body),
+        };
+        let _ = tx.send(res);
+    });
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io_err(
+            "reading HTTP response body",
+            format!("timed out after {}ms", timeout_label.as_millis()),
+        ));
+    }
+    match rx.recv_timeout(remaining) {
+        Ok(res) => res,
+        Err(RecvTimeoutError::Timeout) => Err(io_err(
+            "reading HTTP response body",
+            format!("timed out after {}ms", timeout_label.as_millis()),
+        )),
+        Err(RecvTimeoutError::Disconnected) => {
+            Err(protocol("HTTP body reader terminated unexpectedly"))
+        }
+    }
 }
 
 fn check_status(status: u16) -> Result<(), TransportError> {
@@ -863,9 +1109,10 @@ fn post_raw(
 /// with 2xx, else `None`. Never fails the audit on network errors.
 pub fn probe_untrusted_origin(url: &str) -> Option<u16> {
     let parsed = parse_url(url).ok()?;
-    check_http_target(&parsed).ok()?;
+    let pinned = resolve_and_pin_http_target(&parsed).ok()?;
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
+        .resolver(pinned)
         .timeout_connect(Duration::from_secs(3))
         .timeout_read(Duration::from_secs(5))
         .timeout(Duration::from_secs(8))
@@ -909,19 +1156,72 @@ fn parse_direct_response(body: &[u8], expected_id: u64) -> Result<JsonValue, Tra
             "HTTP response id does not match request id {expected_id}"
         )));
     }
-    json_rpc_result(&value)
+    json_rpc_result(value)
 }
 
-/// Scan SSE events for the JSON-RPC response with `expected_id`, discarding
-/// up to [`MAX_DISCARDED_HEARTBEATS`] other events first.
-fn response_from_sse<R: Read>(
-    parser: &mut SseParser<R>,
+/// Background-thread wrapper around [`SseParser`] enabling hard wall-clock
+/// deadlines (`recv_timeout`) on both Streamable SSE responses and persistent
+/// Legacy SSE streams (W4-HIGH-1 R1 + W3-HIGH-1 R2).
+struct SseChannel {
+    rx: mpsc::Receiver<Result<Option<SseEvent>, TransportError>>,
+}
+
+impl SseChannel {
+    fn spawn(reader: Box<dyn Read + Send + Sync>) -> Result<Self, TransportError> {
+        let guard = InflightReaderGuard::try_acquire()?;
+        let (tx, rx) = mpsc::sync_channel::<Result<Option<SseEvent>, TransportError>>(16);
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let mut parser = SseParser::new(reader);
+            loop {
+                let item = parser.next_event();
+                let stop = matches!(item, Ok(None) | Err(_));
+                if tx.send(item).is_err() || stop {
+                    break;
+                }
+            }
+        });
+        Ok(Self { rx })
+    }
+
+    fn next_event_before(
+        &mut self,
+        deadline: Instant,
+        timeout_label: Duration,
+        what: &str,
+    ) -> Result<Option<SseEvent>, TransportError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io_err(
+                "reading SSE stream",
+                format!("timed out after {}ms {what}", timeout_label.as_millis()),
+            ));
+        }
+        match self.rx.recv_timeout(remaining) {
+            Ok(item) => item,
+            Err(RecvTimeoutError::Timeout) => Err(io_err(
+                "reading SSE stream",
+                format!("timed out after {}ms {what}", timeout_label.as_millis()),
+            )),
+            Err(RecvTimeoutError::Disconnected) => Ok(None),
+        }
+    }
+}
+
+/// Scan SSE events for the JSON-RPC response with `expected_id`, enforcing
+/// BOTH [`MAX_DISCARDED_HEARTBEATS`] and an absolute wall-clock `deadline`
+/// (W4-HIGH-1 R1 + W3-HIGH-1 R2).
+fn response_from_sse(
+    sse: &mut SseChannel,
     expected_id: u64,
+    deadline: Instant,
+    timeout_label: Duration,
 ) -> Result<JsonValue, TransportError> {
     let mut discarded = 0usize;
+    let what = format!("waiting for SSE response {expected_id}");
     loop {
-        let event = parser
-            .next_event()?
+        let event = sse
+            .next_event_before(deadline, timeout_label, &what)?
             .ok_or_else(|| protocol("SSE stream ended while waiting for a JSON-RPC response"))?;
         if event.data.trim().is_empty() {
             discarded += 1;
@@ -929,7 +1229,7 @@ fn response_from_sse<R: Read>(
             let value = parse_strict(event.data.trim_end())
                 .map_err(|e| protocol(format!("SSE event carried invalid JSON: {e}")))?;
             if id_matches(&value, expected_id) {
-                return json_rpc_result(&value);
+                return json_rpc_result(value);
             }
             discarded += 1;
         }
@@ -943,15 +1243,14 @@ fn response_from_sse<R: Read>(
 
 /// HTTP transport: Streamable HTTP first, Legacy HTTP+SSE as a fallback.
 ///
-/// The two MCP HTTP flavours share one struct because the flavour is only
-/// known after the first POST: if the server answers the POST with 404 or
-/// 405, there is no streamable endpoint here, so the transport opens the
-/// Legacy GET stream and re-sends the same request as a POST to the
-/// `endpoint` it yields. A server that answers neither way is a transport
-/// error. The flavour, once decided, is fixed for the life of the
-/// transport.
+/// Enforces an absolute per-request wall-clock deadline (`read_timeout`) across
+/// connect, slow headers, slow body drips, and SSE heartbeats (W4-HIGH-1 R1 +
+/// W3-HIGH-1 R2).
 pub struct HttpTransport {
-    agent: ureq::Agent,
+    post_agent: ureq::Agent,
+    sse_agent: ureq::Agent,
+    pinned: PinnedResolver,
+    read_timeout: Duration,
     url: String,
     headers: Vec<RedactedHeader>,
     session_id: Option<String>,
@@ -961,17 +1260,36 @@ pub struct HttpTransport {
 
 enum HttpFlavour {
     Streamable,
-    Legacy {
-        endpoint: String,
-        sse: SseParser<Box<dyn Read + Send + Sync>>,
-    },
+    Legacy { endpoint: String, sse: SseChannel },
 }
 
 impl HttpTransport {
+    #[allow(dead_code)]
     pub fn new(url: String, headers: &[RedactedHeader]) -> Result<Self, TransportError> {
-        // The URL was already validated + DNS-checked by `connect`.
+        Self::with_timeout(url, headers, READ_TIMEOUT)
+    }
+
+    pub fn with_timeout(
+        url: String,
+        headers: &[RedactedHeader],
+        read_timeout: Duration,
+    ) -> Result<Self, TransportError> {
+        let parsed = parse_url(&url)?;
+        let pinned = resolve_and_pin_http_target(&parsed)?;
+        Self::with_pinned_timeout(url, headers, read_timeout, pinned)
+    }
+
+    pub(crate) fn with_pinned_timeout(
+        url: String,
+        headers: &[RedactedHeader],
+        read_timeout: Duration,
+        pinned: PinnedResolver,
+    ) -> Result<Self, TransportError> {
         Ok(Self {
-            agent: build_agent(),
+            post_agent: build_post_agent(read_timeout, pinned.clone()),
+            sse_agent: build_sse_agent(read_timeout, pinned.clone()),
+            pinned,
+            read_timeout,
             url,
             headers: headers.to_vec(),
             session_id: None,
@@ -979,13 +1297,16 @@ impl HttpTransport {
         })
     }
 
-    fn request_streamable(
+    fn request_streamable_inner(
         &mut self,
         id: u64,
         request_json: &str,
-    ) -> Result<JsonValue, TransportError> {
+        deadline: Instant,
+        expected_raw_result: Option<&[u8]>,
+        capture_raw_result: bool,
+    ) -> Result<CachedRpcResult, TransportError> {
         let response = post_raw(
-            &self.agent,
+            &self.post_agent,
             &self.url,
             &self.headers,
             self.session_id.as_deref(),
@@ -998,25 +1319,85 @@ impl HttpTransport {
         }
         check_status(status)?;
         if content_type.contains("text/event-stream") {
-            let mut parser = SseParser::new(response.into_reader());
-            response_from_sse(&mut parser, id)
+            let mut sse = SseChannel::spawn(response.into_reader())?;
+            let result = response_from_sse(&mut sse, id, deadline, self.read_timeout)?;
+            Ok(CachedRpcResult::Parsed {
+                result,
+                raw_result: None,
+            })
         } else {
-            let body = read_capped_body_bytes(response)?;
+            let body = read_capped_body_bytes_before(response, deadline, self.read_timeout)?;
             if body.is_empty() {
-                Err(protocol(format!(
+                return Err(protocol(format!(
                     "streamable HTTP server returned status {status} with an empty body for request {id}"
-                )))
-            } else {
-                parse_direct_response(&body, id)
+                )));
             }
+            let trimmed = {
+                let mut end = body.len();
+                while end > 0 && body[end - 1].is_ascii_whitespace() {
+                    end -= 1;
+                }
+                let mut start = 0usize;
+                while start < end && body[start].is_ascii_whitespace() {
+                    start += 1;
+                }
+                &body[start..end]
+            };
+            let exact_prefix = if expected_raw_result.is_some() || capture_raw_result {
+                Some(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":"))
+            } else {
+                None
+            };
+            if let (Some(expected_bytes), Some(prefix)) =
+                (expected_raw_result, exact_prefix.as_deref())
+            {
+                let pb = prefix.as_bytes();
+                if trimmed.len() == pb.len() + expected_bytes.len() + 1
+                    && trimmed.starts_with(pb)
+                    && trimmed.ends_with(b"}")
+                    && &trimmed[pb.len()..trimmed.len() - 1] == expected_bytes
+                {
+                    return Ok(CachedRpcResult::Unchanged);
+                }
+            }
+            let result = parse_direct_response(trimmed, id)?;
+            let raw_result = if capture_raw_result {
+                exact_prefix.as_deref().and_then(|prefix| {
+                    let pb = prefix.as_bytes();
+                    if trimmed.len() > pb.len() + 1
+                        && trimmed.starts_with(pb)
+                        && trimmed.ends_with(b"}")
+                    {
+                        Some(trimmed[pb.len()..trimmed.len() - 1].to_vec())
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            Ok(CachedRpcResult::Parsed { result, raw_result })
         }
     }
 
-    fn open_legacy(
+    fn request_streamable(
         &mut self,
-    ) -> Result<(String, SseParser<Box<dyn Read + Send + Sync>>), TransportError> {
+        id: u64,
+        request_json: &str,
+        deadline: Instant,
+    ) -> Result<JsonValue, TransportError> {
+        match self.request_streamable_inner(id, request_json, deadline, None, false)? {
+            CachedRpcResult::Parsed { result, .. } => Ok(result),
+            CachedRpcResult::Unchanged => Err(protocol("unexpected unchanged HTTP cache hit")),
+        }
+    }
+
+    fn open_legacy(&mut self, deadline: Instant) -> Result<(String, SseChannel), TransportError> {
         let base = parse_url(&self.url)?;
-        let request = self.agent.get(&self.url).set("Accept", "text/event-stream");
+        let request = self
+            .sse_agent
+            .get(&self.url)
+            .set("Accept", "text/event-stream");
         let request = apply_headers(request, &self.headers, None);
         let response = request.call().map_err(|e| ureq_err("GET SSE stream", e))?;
         let status = response.status();
@@ -1026,15 +1407,19 @@ impl HttpTransport {
                 "legacy SSE stream did not return 200".to_string(),
             ));
         }
-        let mut parser = SseParser::new(response.into_reader());
+        let mut sse = SseChannel::spawn(response.into_reader())?;
         let mut discarded = 0usize;
         loop {
-            let event = parser
-                .next_event()?
+            let event = sse
+                .next_event_before(
+                    deadline,
+                    self.read_timeout,
+                    "waiting for SSE endpoint event",
+                )?
                 .ok_or_else(|| protocol("SSE stream ended before yielding an endpoint event"))?;
             if event.event == "endpoint" && !event.data.trim().is_empty() {
                 let endpoint = resolve_endpoint(&base, event.data.trim())?;
-                return Ok((endpoint, parser));
+                return Ok((endpoint, sse));
             }
             discarded += 1;
             if discarded > MAX_DISCARDED_HEARTBEATS {
@@ -1045,7 +1430,12 @@ impl HttpTransport {
         }
     }
 
-    fn request_legacy(&mut self, id: u64, request_json: &str) -> Result<JsonValue, TransportError> {
+    fn request_legacy(
+        &mut self,
+        id: u64,
+        request_json: &str,
+        deadline: Instant,
+    ) -> Result<JsonValue, TransportError> {
         let (endpoint, mut sse) = match self.flavour.take() {
             Some(HttpFlavour::Legacy { endpoint, sse }) => (endpoint, sse),
             _ => {
@@ -1054,7 +1444,7 @@ impl HttpTransport {
                 ));
             }
         };
-        let result = self.request_legacy_inner(id, request_json, &endpoint, &mut sse);
+        let result = self.request_legacy_inner(id, request_json, &endpoint, &mut sse, deadline);
         self.flavour = Some(HttpFlavour::Legacy { endpoint, sse });
         result
     }
@@ -1064,19 +1454,26 @@ impl HttpTransport {
         id: u64,
         request_json: &str,
         endpoint: &str,
-        sse: &mut SseParser<Box<dyn Read + Send + Sync>>,
+        sse: &mut SseChannel,
+        deadline: Instant,
     ) -> Result<JsonValue, TransportError> {
-        let response = post_raw(&self.agent, endpoint, &self.headers, None, request_json)?;
+        let response = post_raw(
+            &self.post_agent,
+            endpoint,
+            &self.headers,
+            None,
+            request_json,
+        )?;
         let status = response.status();
         let content_type = response.content_type().to_string();
         check_status(status)?;
         if content_type.contains("text/event-stream") {
-            let mut parser = SseParser::new(response.into_reader());
-            response_from_sse(&mut parser, id)
+            let mut post_sse = SseChannel::spawn(response.into_reader())?;
+            response_from_sse(&mut post_sse, id, deadline, self.read_timeout)
         } else {
-            let body = read_capped_body_bytes(response)?;
+            let body = read_capped_body_bytes_before(response, deadline, self.read_timeout)?;
             if body.is_empty() {
-                response_from_sse(sse, id)
+                response_from_sse(sse, id, deadline, self.read_timeout)
             } else {
                 parse_direct_response(&body, id)
             }
@@ -1086,14 +1483,15 @@ impl HttpTransport {
 
 impl McpTransport for HttpTransport {
     fn request(&mut self, id: u64, request_json: &str) -> Result<JsonValue, TransportError> {
+        let deadline = Instant::now() + self.read_timeout;
         match &self.flavour {
-            Some(HttpFlavour::Streamable) => self.request_streamable(id, request_json),
-            Some(HttpFlavour::Legacy { .. }) => self.request_legacy(id, request_json),
+            Some(HttpFlavour::Streamable) => self.request_streamable(id, request_json, deadline),
+            Some(HttpFlavour::Legacy { .. }) => self.request_legacy(id, request_json, deadline),
             None => {
                 // First request: try Streamable. A 404/405 means "no
                 // streamable endpoint here" — fall back to Legacy. Any
                 // other failure is reported as-is.
-                match self.request_streamable(id, request_json) {
+                match self.request_streamable(id, request_json, deadline) {
                     Ok(result) => {
                         self.flavour = Some(HttpFlavour::Streamable);
                         Ok(result)
@@ -1101,12 +1499,40 @@ impl McpTransport for HttpTransport {
                     Err(TransportError::HttpStatus(status, _))
                         if status == 404 || status == 405 =>
                     {
-                        let (endpoint, sse) = self.open_legacy()?;
+                        let (endpoint, sse) = self.open_legacy(deadline)?;
                         self.flavour = Some(HttpFlavour::Legacy { endpoint, sse });
-                        self.request_legacy(id, request_json)
+                        self.request_legacy(id, request_json, deadline)
                     }
                     Err(other) => Err(other),
                 }
+            }
+        }
+    }
+
+    fn request_cached_result(
+        &mut self,
+        id: u64,
+        request_json: &str,
+        expected_raw_result: Option<&[u8]>,
+    ) -> Result<CachedRpcResult, TransportError> {
+        let deadline = Instant::now() + self.read_timeout;
+        match &self.flavour {
+            Some(HttpFlavour::Streamable) => {
+                self.request_streamable_inner(id, request_json, deadline, expected_raw_result, true)
+            }
+            Some(HttpFlavour::Legacy { .. }) => {
+                let result = self.request_legacy(id, request_json, deadline)?;
+                Ok(CachedRpcResult::Parsed {
+                    result,
+                    raw_result: None,
+                })
+            }
+            None => {
+                let result = self.request(id, request_json)?;
+                Ok(CachedRpcResult::Parsed {
+                    result,
+                    raw_result: None,
+                })
             }
         }
     }
@@ -1115,7 +1541,7 @@ impl McpTransport for HttpTransport {
         match &self.flavour {
             Some(HttpFlavour::Streamable) => {
                 let response = post_raw(
-                    &self.agent,
+                    &self.post_agent,
                     &self.url,
                     &self.headers,
                     self.session_id.as_deref(),
@@ -1135,7 +1561,7 @@ impl McpTransport for HttpTransport {
                     _ => return Err(protocol("legacy transport lost its endpoint")),
                 };
                 let response = post_raw(
-                    &self.agent,
+                    &self.post_agent,
                     &endpoint,
                     &self.headers,
                     None,
@@ -1161,12 +1587,16 @@ impl McpTransport for HttpTransport {
     }
 
     fn close(&mut self) {
-        // Streamable HTTP: best-effort clean DELETE termination of the
-        // session. Any failure is ignored — the session simply expires.
+        // Streamable HTTP: best-effort clean DELETE termination bounded to 2 s
+        // so a hostile server stalling on DELETE cannot hang CLI shutdown (V7-REL).
         if let (Some(HttpFlavour::Streamable), Some(session)) =
             (&self.flavour, self.session_id.clone())
         {
-            let request = self.agent.delete(&self.url).set("Mcp-Session-Id", &session);
+            let close_timeout = self.read_timeout.min(Duration::from_secs(2));
+            let close_agent = build_post_agent(close_timeout, self.pinned.clone());
+            let request = close_agent
+                .delete(&self.url)
+                .set("Mcp-Session-Id", &session);
             let request = apply_headers(request, &self.headers, None);
             let _ = request.call();
         }
@@ -1233,6 +1663,21 @@ mod tests {
             resolve_endpoint(&base, "http://127.0.0.1:8080/messages").unwrap(),
             "http://127.0.0.1:8080/messages"
         );
+    }
+
+    #[test]
+    fn v14_pinned_resolver_blocks_dns_rebinding_and_unexpected_targets() {
+        use ureq::Resolver as _;
+        let literal = parse_url("http://127.0.0.1:8080/mcp").unwrap();
+        let pinned = resolve_and_pin_http_target(&literal).unwrap();
+        let ok_addrs = pinned.resolve("127.0.0.1:8080").unwrap();
+        assert_eq!(ok_addrs.len(), 1);
+        assert_eq!(ok_addrs[0].port(), 8080);
+        // Any attempt to connect to a different host:port fails closed (PermissionDenied)
+        let err = pinned.resolve("169.254.169.254:80").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let err2 = pinned.resolve("127.0.0.1:9090").unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     #[test]
@@ -1418,5 +1863,122 @@ mod tests {
             matches!(err, TransportError::Io(ref m) if m.contains("timed out")),
             "expected timeout on stalled tools/list, got {err:?}"
         );
+    }
+
+    #[test]
+    fn w4_high_1_r1_and_w3_high_1_r2_http_slow_drip_and_sse_heartbeat_drip_timeout() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        // 1. W4-HIGH-1 (R1): HTTP slow-body drip (1 byte every 250ms) must fail
+        // within total read_timeout (1.0s) instead of resetting SO_RCVTIMEO forever.
+        let listener_drip = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_drip = listener_drip.local_addr().unwrap();
+        let h1 = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener_drip.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n",
+                );
+                let _ = stream.flush();
+                for _ in 0..16 {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if stream.write_all(b" ").is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let mut t1 = HttpTransport::with_timeout(
+            format!("http://{addr_drip}/mcp"),
+            &[],
+            Duration::from_millis(1000),
+        )
+        .unwrap();
+        let start1 = Instant::now();
+        let err1 = t1
+            .request(
+                1,
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            )
+            .unwrap_err();
+        assert!(
+            start1.elapsed() < Duration::from_secs(3),
+            "W4-HIGH-1 R1 slow-drip took too long: {:?} ({err1})",
+            start1.elapsed()
+        );
+
+        // 2. W3-HIGH-1 (R2): Streamable SSE `: ping` heartbeat every 200ms must
+        // fail within total read_timeout (1.0s), not wait for 101 heartbeats.
+        let listener_sse = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_sse = listener_sse.local_addr().unwrap();
+        let h2 = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener_sse.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                );
+                let _ = stream.flush();
+                for n in 0..25 {
+                    let chunk = format!(": ping {n}\n\n");
+                    let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                    if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        });
+        let mut t2 = HttpTransport::with_timeout(
+            format!("http://{addr_sse}/mcp"),
+            &[],
+            Duration::from_millis(1000),
+        )
+        .unwrap();
+        let start2 = Instant::now();
+        let err2 = t2
+            .request(
+                1,
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            )
+            .unwrap_err();
+        assert!(
+            start2.elapsed() < Duration::from_secs(3),
+            "W3-HIGH-1 R2 SSE drip took too long: {:?} ({err2})",
+            start2.elapsed()
+        );
+
+        // 3. Negative control: normal fast JSON response succeeds under the same timeout.
+        let listener_ok = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_ok = listener_ok.local_addr().unwrap();
+        let h3 = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener_ok.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let mut t3 = HttpTransport::with_timeout(
+            format!("http://{addr_ok}/mcp"),
+            &[],
+            Duration::from_millis(1500),
+        )
+        .unwrap();
+        let ok = t3
+            .request(1, r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#)
+            .unwrap();
+        assert_eq!(ok.get("ok"), Some(&JsonValue::Bool(true)));
+
+        let _ = h3.join();
+        drop(h1);
+        drop(h2);
     }
 }

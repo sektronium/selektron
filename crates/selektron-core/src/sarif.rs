@@ -21,8 +21,8 @@ use crate::audit::{
     RULE_SSRF_BLOCKED_IP, RULE_TOOL_DRIFT,
 };
 use crate::error::CoreError;
-use crate::json::sha256_hex;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 /// SARIF format version.
 pub const SARIF_VERSION: &str = "2.1.0";
@@ -161,49 +161,79 @@ fn cwe_tag(cwe: &str) -> String {
     }
 }
 
-fn rule_descriptors() -> Vec<RuleDescriptor> {
-    vec![
-        RuleDescriptor {
-            id: RULE_TOOL_DRIFT,
-            short: "Tool definition drifted from its pin",
-            full: "A tool's name, description or inputSchema changed relative to the pinned manifest, or the tool mutated at runtime (rug pull / tool shadowing).",
-            default_level: "error",
-            security_severity: "8.5",
-            cwe: "CWE-829",
-        },
-        RuleDescriptor {
-            id: RULE_ARG_POLICY_VIOLATION,
-            short: "Argument policy violation",
-            full: "A tool call argument violated the policy: path confinement, directory traversal, forbidden prefix, invalid type, duplicate key, or a numeric/regex bound.",
-            default_level: "error",
-            security_severity: "7.5",
-            cwe: "CWE-20",
-        },
-        RuleDescriptor {
-            id: RULE_SSRF_BLOCKED_IP,
-            short: "SSRF to a non-public address blocked",
-            full: "A resolved or informed destination lies in a non-public IANA range, or is a loopback, link-local or cloud metadata address.",
-            default_level: "error",
-            security_severity: "8.5",
-            cwe: "CWE-918",
-        },
-        RuleDescriptor {
-            id: RULE_AUDIT_FINDING,
-            short: "Audit finding",
-            full: "An embedded-instruction marker was found in a tool description/schema (tool poisoning), a secret-shaped key was exposed in an MCP resource, or a server accepted an untrusted cross-origin request.",
-            default_level: "warning",
-            security_severity: "6.5",
-            cwe: "CWE-94",
-        },
-        RuleDescriptor {
-            id: RULE_INTAKE_ERROR,
-            short: "Intake / protocol error",
-            full: "A protocol failure, duplicate tool names in pagination, an MCP revision outside the allowlist, or a response exceeding the 4 MiB cap.",
-            default_level: "error",
-            security_severity: "7.0",
-            cwe: "CWE-20",
-        },
-    ]
+const RULE_DESCRIPTORS: [RuleDescriptor; 5] = [
+    RuleDescriptor {
+        id: RULE_TOOL_DRIFT,
+        short: "Tool definition drifted from its pin",
+        full: "A tool's name, description or inputSchema changed relative to the pinned manifest, or the tool mutated at runtime (rug pull / tool shadowing).",
+        default_level: "error",
+        security_severity: "8.5",
+        cwe: "CWE-829",
+    },
+    RuleDescriptor {
+        id: RULE_ARG_POLICY_VIOLATION,
+        short: "Argument policy violation",
+        full: "A tool call argument violated the policy: path confinement, directory traversal, forbidden prefix, invalid type, duplicate key, or a numeric/regex bound.",
+        default_level: "error",
+        security_severity: "7.5",
+        cwe: "CWE-20",
+    },
+    RuleDescriptor {
+        id: RULE_SSRF_BLOCKED_IP,
+        short: "SSRF to a non-public address blocked",
+        full: "A resolved or informed destination lies in a non-public IANA range, or is a loopback, link-local or cloud metadata address.",
+        default_level: "error",
+        security_severity: "8.5",
+        cwe: "CWE-918",
+    },
+    RuleDescriptor {
+        id: RULE_AUDIT_FINDING,
+        short: "Audit finding",
+        full: "An embedded-instruction marker was found in a tool description/schema (tool poisoning), a secret-shaped key was exposed in an MCP resource, or a server accepted an untrusted cross-origin request.",
+        default_level: "warning",
+        security_severity: "6.5",
+        cwe: "CWE-94",
+    },
+    RuleDescriptor {
+        id: RULE_INTAKE_ERROR,
+        short: "Intake / protocol error",
+        full: "A protocol failure, duplicate tool names in pagination, an MCP revision outside the allowlist, or a response exceeding the 4 MiB cap.",
+        default_level: "error",
+        security_severity: "7.0",
+        cwe: "CWE-20",
+    },
+];
+
+/// Compute the 16-hex-char SARIF partial fingerprint directly via streaming
+/// SHA-256 without allocating an intermediate formatted string (V12-PERF).
+fn sarif_fingerprint_16(rule_id: &str, message: &str, file: &str, start_line: u32) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(rule_id.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(message.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(file.as_bytes());
+    hasher.update(b":");
+    let mut num_buf = [0u8; 16];
+    let mut n = start_line;
+    let mut pos = num_buf.len();
+    loop {
+        pos -= 1;
+        num_buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    hasher.update(&num_buf[pos..]);
+    let digest = hasher.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(16);
+    for &byte in &digest[..8] {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// Convert findings into a SARIF 2.1.0 document. `tool_version` is written
@@ -213,13 +243,12 @@ fn rule_descriptors() -> Vec<RuleDescriptor> {
 /// under `selektron/audit-finding` with their original rule id preserved in
 /// the message, so no finding is ever dropped.
 pub fn findings_to_sarif(findings: &[Finding], tool_version: &str) -> SarifDocument {
-    let descriptors = rule_descriptors();
     debug_assert_eq!(
-        descriptors.len(),
+        RULE_DESCRIPTORS.len(),
         ALL_RULE_IDS.len(),
         "SARIF rule table must cover every rule id"
     );
-    let rules: Vec<SarifRule> = descriptors
+    let rules: Vec<SarifRule> = RULE_DESCRIPTORS
         .iter()
         .map(|d| SarifRule {
             id: d.id,
@@ -244,7 +273,9 @@ pub fn findings_to_sarif(findings: &[Finding], tool_version: &str) -> SarifDocum
     let results: Vec<SarifResult> = findings
         .iter()
         .map(|finding| {
-            let matched = descriptors.iter().position(|d| d.id == finding.rule_id);
+            let matched = RULE_DESCRIPTORS
+                .iter()
+                .position(|d| d.id == finding.rule_id);
             let (rule_index, rule_id, message_text) = match matched {
                 Some(idx) => (idx, finding.rule_id.clone(), finding.message.clone()),
                 None => (
@@ -254,13 +285,8 @@ pub fn findings_to_sarif(findings: &[Finding], tool_version: &str) -> SarifDocum
                 ),
             };
             let start_line = finding.location.line.max(1);
-            let fingerprint = sha256_hex(
-                format!(
-                    "{rule_id}\n{message_text}\n{}:{start_line}",
-                    finding.location.file
-                )
-                .as_bytes(),
-            );
+            let fingerprint_16 =
+                sarif_fingerprint_16(&rule_id, &message_text, &finding.location.file, start_line);
             SarifResult {
                 rule_id,
                 rule_index,
@@ -278,7 +304,7 @@ pub fn findings_to_sarif(findings: &[Finding], tool_version: &str) -> SarifDocum
                     },
                 }],
                 partial_fingerprints: SarifFingerprints {
-                    selektron_v1: fingerprint[..16].to_string(),
+                    selektron_v1: fingerprint_16,
                 },
                 properties: finding
                     .cwe

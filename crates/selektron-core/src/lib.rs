@@ -28,6 +28,7 @@ pub mod json;
 pub mod manifest;
 pub mod policy;
 pub mod sarif;
+pub(crate) mod unicode_tables;
 
 pub use audit::{
     audit_resource_key, audit_resource_keys, audit_tool_description, audit_tool_schema,
@@ -39,16 +40,18 @@ pub use audit::{
 pub use error::{CoreError, JsonError};
 pub use json::{
     canonicalize, digest_json, format_es6_number, json_to_serde, parse_strict, parse_strict_bytes,
-    sha256_hex, utf16_cmp, JsonValue,
+    parse_strict_tape, parse_strict_tape_bytes, sha256_hex, utf16_cmp, JsonTape, JsonValue,
+    TapeNode,
 };
 pub use manifest::{
-    pin_from_definition, tool_digest, verify_pin, Manifest, PinResult, ToolDefinition, ToolPin,
-    MANIFEST_VERSION,
+    pin_from_definition, tool_digest, verify_pin, Manifest, ManifestIndex, PinResult,
+    ToolDefinition, ToolPin, MANIFEST_VERSION,
 };
 pub use policy::{
-    extract_host, normalize_ssrf_host, path_has_prefix, path_traversal_reason, policy_digest,
-    sanitize_args, select, verify_policy_digest, CompiledPolicy, Decision, DenyKind, DenyReason,
-    EvaluationInput, NumericBound, Policy, ToolRule, MAX_SELECTOR_INDEX, POLICY_VERSION,
+    extract_host, is_path_field_name, is_url_field_name, normalize_ssrf_host, path_has_prefix,
+    path_traversal_reason, pick_non_matching_regex_probe, policy_digest, sanitize_args, select,
+    verify_policy_digest, CompiledPolicy, Decision, DenyKind, DenyReason, EvaluationInput,
+    NumericBound, Policy, TapeVerdict, ToolRule, MAX_SELECTOR_INDEX, POLICY_VERSION,
 };
 pub use sarif::{
     findings_to_sarif, sarif_to_json, sarif_to_json_compact, SarifDocument, TOOL_VERSION,

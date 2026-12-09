@@ -212,7 +212,7 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, file_name: &str) -> Result<
 // Content scan: local paths / PII / secrets
 // ---------------------------------------------------------------------------
 
-fn scan_tree(root: &Path, dir: &Path, findings: &mut Vec<HygieneFinding>) -> Result<(), CliError> {
+fn collect_scannable_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CliError> {
     let entries = fs::read_dir(dir)
         .map_err(|e| CliError::config(format!("reading directory {}: {e}", dir.display())))?;
     let mut entries: Vec<_> = entries.collect();
@@ -232,26 +232,95 @@ fn scan_tree(root: &Path, dir: &Path, findings: &mut Vec<HygieneFinding>) -> Res
             if name == ".git" || name == "target" || name == "node_modules" {
                 continue;
             }
-            scan_tree(root, &path, findings)?;
+            collect_scannable_files(&path, out)?;
         } else if file_type.is_file() {
-            scan_file(root, &path, findings);
+            out.push(path);
         }
     }
     Ok(())
 }
 
+/// Parallel content scan across CPU cores via `std::thread::scope`
+/// (V8-CONCURRENCY): lock-free per-worker finding buffers merged in exact
+/// deterministic `(file, line, message)` order.
+fn scan_tree(root: &Path, dir: &Path, findings: &mut Vec<HygieneFinding>) -> Result<(), CliError> {
+    let mut files = Vec::new();
+    collect_scannable_files(dir, &mut files)?;
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(1);
+    if files.len() < 16 || workers <= 1 {
+        for path in &files {
+            scan_file(root, path, findings);
+        }
+        return Ok(());
+    }
+    let chunk_size = files.len().div_ceil(workers);
+    let mut parallel_findings: Vec<HygieneFinding> = std::thread::scope(|scope| {
+        let handles: Vec<_> = files
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    for path in chunk {
+                        scan_file(root, path, &mut local);
+                    }
+                    local
+                })
+            })
+            .collect();
+        let mut merged = Vec::new();
+        for h in handles {
+            if let Ok(part) = h.join() {
+                merged.extend(part);
+            }
+        }
+        merged
+    });
+    parallel_findings.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    findings.extend(parallel_findings);
+    Ok(())
+}
+
 fn scan_file(root: &Path, path: &Path, findings: &mut Vec<HygieneFinding>) {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    use std::io::Read;
+    let display = display_path(root, path);
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
         Err(e) => {
             findings.push(HygieneFinding::new(
-                display_path(root, path),
+                display,
                 1,
                 format!("unreadable file: {e}"),
             ));
             return;
         }
     };
+    // W3-LOW-3: cap read at MAX_PAYLOAD_BYTES + 1 so giant text files (e.g.
+    // 500 MB) never exhaust RAM during `selektron hygiene`.
+    let cap = selektron_core::MAX_PAYLOAD_BYTES;
+    let mut bytes = Vec::new();
+    if let Err(e) = file.take((cap + 1) as u64).read_to_end(&mut bytes) {
+        findings.push(HygieneFinding::new(
+            display,
+            1,
+            format!("unreadable file: {e}"),
+        ));
+        return;
+    }
+    if bytes.len() > cap {
+        findings.push(HygieneFinding::new(
+            display,
+            1,
+            format!("file exceeds {cap}-byte hygiene scan cap"),
+        ));
+        return;
+    }
     // Binary files (NUL bytes) and non-UTF-8 files are not scanned.
     if bytes.iter().take(4096).any(|b| *b == 0) {
         return;
@@ -259,7 +328,6 @@ fn scan_file(root: &Path, path: &Path, findings: &mut Vec<HygieneFinding>) {
     let Ok(text) = String::from_utf8(bytes) else {
         return;
     };
-    let display = display_path(root, path);
     for (index, line) in text.lines().enumerate() {
         let line_number = index as u32 + 1;
         if let Some(matched) = find_local_path(line) {
@@ -278,11 +346,12 @@ fn scan_file(root: &Path, path: &Path, findings: &mut Vec<HygieneFinding>) {
                 format!("secret-shaped string ({redacted})"),
             ));
         }
-        if let Some(matched) = find_email(line) {
+        if find_email(line).is_some() {
+            // W3-LOW-2: never echo raw PII email addresses verbatim to stdout/CI logs.
             findings.push(HygieneFinding::new(
                 display.clone(),
                 line_number,
-                format!("email address (PII) {matched:?}"),
+                "email address (PII) [REDACTED]".to_string(),
             ));
         }
     }
@@ -291,27 +360,36 @@ fn scan_file(root: &Path, path: &Path, findings: &mut Vec<HygieneFinding>) {
 /// A concrete local path: `/home/<name>/`, `/Users/<name>/`, or
 /// `C:\<name>`. Placeholders (`...`), bare markers, and regex
 /// alternations do not match.
+/// Runtime-built path markers cached once per process via `OnceLock` (V11-PERF):
+/// keeps `/home/` and `/Users/` completely absent from `.rodata` (`LOCAL_PATHS=0`)
+/// while eliminating 4 heap allocations per scanned line.
+fn local_path_markers() -> &'static ([String; 3], String) {
+    static MARKERS: std::sync::OnceLock<([String; 3], String)> = std::sync::OnceLock::new();
+    MARKERS.get_or_init(|| {
+        (
+            [
+                ['/', 'h', 'o', 'm', 'e', '/'].iter().collect(),
+                ['/', 'U', 's', 'e', 'r', 's', '/'].iter().collect(),
+                [
+                    '/', 'm', 'n', 't', '/', 'c', '/', 'U', 's', 'e', 'r', 's', '/',
+                ]
+                .iter()
+                .collect(),
+            ],
+            ['C', ':', '\\'].iter().collect(),
+        )
+    })
+}
+
 fn find_local_path(line: &str) -> Option<String> {
-    // Markers are built at runtime from single chars: the literals
-    // "/home/" and "/Users/" must never appear in the binary's
-    // read-only data, or the shipped binary would contain "/home/"
-    // strings and fail the release workflow's own
-    // `grep -E "/home/|/Users/"` check. (Adjacent string literals
-    // land contiguously in .rodata, so even separate literals would
-    // read as one "/home//Users/..." run under `strings`.)
-    let markers: [String; 3] = [
-        ['/', 'h', 'o', 'm', 'e', '/'].iter().collect(),
-        ['/', 'U', 's', 'e', 'r', 's', '/'].iter().collect(),
-        [
-            '/', 'm', 'n', 't', '/', 'c', '/', 'U', 's', 'e', 'r', 's', '/',
-        ]
-        .iter()
-        .collect(),
-    ];
-    let drive: String = ['C', ':', '\\'].iter().collect();
-    for marker in &markers {
+    // Fast byte pre-filter: a line without `/` and `\` cannot contain any path marker.
+    if !line.as_bytes().iter().any(|&b| b == b'/' || b == b'\\') {
+        return None;
+    }
+    let (markers, drive) = local_path_markers();
+    for marker in markers {
         let mut rest = line;
-        while let Some(at) = rest.find(marker) {
+        while let Some(at) = rest.find(marker.as_str()) {
             let after = &rest[at + marker.len()..];
             let segment: String = after
                 .chars()
@@ -350,42 +428,80 @@ fn redact_secret_label(secret: &str) -> String {
     format!("{prefix}...[REDACTED, len={}]", secret.len())
 }
 
-/// One of the documented secret patterns, or `None`.
+/// One of the documented secret patterns, or `None` (V14-PERF + V14-SEC):
+/// zero heap allocations on clean lines, aligned with `selektron-core`
+/// provider prefixes (`AKIA`/`ASIA`, GitHub, GitLab, PyPI, OpenAI/Stripe,
+/// Slack, Google `AIza`, SendGrid `SG.`, `AGE-SECRET-KEY-1`, PEM, high-entropy).
 fn find_secret(line: &str) -> Option<String> {
-    // AWS access key: AKIA + 16 uppercase/digit characters.
-    let mut rest = line;
-    while let Some(at) = rest.find("AKIA") {
-        let after = &rest[at + 4..];
-        let key: String = after.chars().take(16).collect();
-        if key.len() == 16
-            && key
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-        {
-            return Some(format!("AKIA{key}"));
+    let bytes = line.as_bytes();
+    // 1. AWS access key: AKIA / ASIA + 16 uppercase/digit characters.
+    for aws_pfx in ["AKIA", "ASIA"] {
+        let mut rest = line;
+        while let Some(at) = rest.find(aws_pfx) {
+            let after = &rest[at + 4..];
+            let ab = after.as_bytes();
+            if ab.len() >= 16
+                && ab[..16]
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                return Some(rest[at..at + 20].to_string());
+            }
+            rest = after;
         }
-        rest = after;
     }
-    // GitHub fine-grained and classic token prefixes, plus PyPI tokens (N-13).
+    // 2. Provider token prefixes (zero-alloc byte slicing until confirmed hit).
     for (prefix, min_tail) in [
         ("github_pat_", 20usize),
         ("ghp_", 30),
         ("gho_", 30),
         ("ghs_", 30),
+        ("ghu_", 30),
+        ("ghr_", 30),
+        ("glpat-", 16),
         ("pypi-", 20),
+        ("sk_live_", 16),
+        ("sk-", 20),
+        ("xoxb-", 16),
+        ("AIza", 30),
+        ("AGE-SECRET-KEY-1", 20),
     ] {
         if let Some(at) = line.find(prefix) {
-            let after = &line[at + prefix.len()..];
-            let token: String = after
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                .collect();
-            if token.len() >= min_tail {
-                return Some(format!("{prefix}{token}"));
+            let after = &bytes[at + prefix.len()..];
+            let mut end = 0usize;
+            while end < after.len()
+                && (after[end].is_ascii_alphanumeric() || matches!(after[end], b'_' | b'-'))
+            {
+                end += 1;
+            }
+            if end >= min_tail {
+                return Some(line[at..at + prefix.len() + end].to_string());
             }
         }
     }
-    // PEM private-key header. The two markers live in separate bindings
+    // 2b. SendGrid API key: SG.<>=16>.<>=20>
+    if let Some(at) = line.find("SG.") {
+        let after = &bytes[at + 3..];
+        let mut p = 0usize;
+        while p < after.len()
+            && (after[p].is_ascii_alphanumeric() || matches!(after[p], b'_' | b'-'))
+        {
+            p += 1;
+        }
+        if p >= 16 && after.get(p) == Some(&b'.') {
+            let seg2_start = p + 1;
+            let mut end = seg2_start;
+            while end < after.len()
+                && (after[end].is_ascii_alphanumeric() || matches!(after[end], b'_' | b'-'))
+            {
+                end += 1;
+            }
+            if end - seg2_start >= 20 {
+                return Some(line[at..at + 3 + end].to_string());
+            }
+        }
+    }
+    // 3. PEM private-key header. The two markers live in separate bindings
     // so that this very check does not itself contain both halves of the
     // pattern on one line.
     let begin_marker = "-----BEGIN";
@@ -393,41 +509,83 @@ fn find_secret(line: &str) -> Option<String> {
     if line.contains(begin_marker) && line.contains(private_marker) {
         return Some("private-key header".to_string());
     }
-    // High-entropy token-like string (32+ chars, mixed case + digit,
-    // not only hexadecimal).
-    for token in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
-        if token.len() >= 32
-            && token.chars().any(|c| c.is_ascii_uppercase())
-            && token.chars().any(|c| c.is_ascii_lowercase())
-            && token.chars().any(|c| c.is_ascii_digit())
-            && !token.chars().all(|c| c.is_ascii_hexdigit())
+    // 4. High-entropy token-like string (32+ chars, mixed case + digit,
+    // not only hexadecimal), scanned in a single byte pass.
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len()
+            && !(bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-'))
         {
-            return Some(token.to_string());
+            i += 1;
+        }
+        let start = i;
+        let mut has_upper = false;
+        let mut has_lower = false;
+        let mut has_digit = false;
+        let mut all_hex = true;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_uppercase() {
+                has_upper = true;
+                if b > b'F' {
+                    all_hex = false;
+                }
+            } else if b.is_ascii_lowercase() {
+                has_lower = true;
+                if b > b'f' {
+                    all_hex = false;
+                }
+            } else if b.is_ascii_digit() {
+                has_digit = true;
+            } else if matches!(b, b'_' | b'-') {
+                all_hex = false;
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        if i - start >= 32 && has_upper && has_lower && has_digit && !all_hex {
+            return Some(line[start..i].to_string());
         }
     }
     None
 }
 
-/// A plausible email address (PII).
+/// A plausible email address (PII), zero-alloc on clean lines (V14-PERF).
 fn find_email(line: &str) -> Option<String> {
-    for (at, _) in line.char_indices().filter(|(_, c)| *c == '@') {
-        let left: String = line[..at]
-            .chars()
-            .rev()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-'))
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        let right: String = line[at + 1..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
-            .collect();
-        if !left.is_empty() {
-            if let Some((_, tld)) = right.rsplit_once('.') {
-                if tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()) {
-                    return Some(format!("{left}@{right}"));
-                }
+    let bytes = line.as_bytes();
+    if !bytes.contains(&b'@') {
+        return None;
+    }
+    for (at, &b) in bytes.iter().enumerate() {
+        if b != b'@' {
+            continue;
+        }
+        let mut left_start = at;
+        while left_start > 0 {
+            let lb = bytes[left_start - 1];
+            if lb.is_ascii_alphanumeric() || matches!(lb, b'.' | b'_' | b'%' | b'+' | b'-') {
+                left_start -= 1;
+            } else {
+                break;
+            }
+        }
+        if left_start == at {
+            continue;
+        }
+        let mut right_end = at + 1;
+        while right_end < bytes.len() {
+            let rb = bytes[right_end];
+            if rb.is_ascii_alphanumeric() || matches!(rb, b'.' | b'-') {
+                right_end += 1;
+            } else {
+                break;
+            }
+        }
+        let right = &line[at + 1..right_end];
+        if let Some((_, tld)) = right.rsplit_once('.') {
+            if tld.len() >= 2 && tld.bytes().all(|c| c.is_ascii_alphabetic()) {
+                return Some(line[left_start..right_end].to_string());
             }
         }
     }

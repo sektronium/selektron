@@ -21,6 +21,8 @@ cargo build --release --offline --manifest-path "$WORK/perf_gates/Cargo.toml"
 PG_BIN="$WORK/perf_gates/target/release"
 "$PG_BIN/perf_gates"
 "$PG_BIN/perf_payload"
+"$PG_BIN/perf_json_vs_stdlib"
+"$PG_BIN/perf_v11_ops"
 "$PG_BIN/perf_redact"
 "$PG_BIN/perf_ssrf"
 "$PG_BIN/perf_pin"
@@ -50,10 +52,9 @@ python3 "$REPO_ROOT/benches/measure.py" --runs "$RUNS" --label G4-direct-audit -
 python3 - "$WORK/g1.json" "$WORK/g2.json" "$WORK/g3.json" "$WORK/g4.json" <<'PY'
 import json, sys
 g1, g2, g3, g4 = [json.load(open(p)) for p in sys.argv[1:5]]
-print(f"G1 cold p95={g1['wall_s']['p95']*1000:.1f}ms rss_p95={g1['maxrss_kib']['p95']}KiB")
-print(f"G2 intake+audit(script) p95={g2['wall_s']['p95']*1000:.1f}ms rss_p95={g2['maxrss_kib']['p95']}KiB")
-print(f"G3 intake p95={g3['wall_s']['p95']*1000:.1f}ms rss_p95={g3['maxrss_kib']['p95']}KiB")
-print(f"G4 audit p95={g4['wall_s']['p95']*1000:.1f}ms rss_p95={g4['maxrss_kib']['p95']}KiB")
+for lbl, m in (("G1 cold", g1), ("G2 intake+audit(script)", g2), ("G3 intake", g3), ("G4 audit", g4)):
+    hl = m.get("host_load", {})
+    print(f"{lbl} p50={m['wall_s']['p50']*1000:.1f}ms p95={m['wall_s']['p95']*1000:.1f}ms rss_p95={m['maxrss_kib']['p95']}KiB load1={hl.get('load1')} load5={hl.get('load5')} cargo_rustc={hl.get('max_cargo_rustc_procs_observed')}")
 assert g1["wall_s"]["p95"] <= 0.010, f"G1 FAIL: {g1['wall_s']['p95']}"
 assert g2["wall_s"]["p95"] <= 0.075, f"G2 FAIL: {g2['wall_s']['p95']}"
 assert g3["wall_s"]["p95"] <= 0.010, f"G3 FAIL: {g3['wall_s']['p95']}"

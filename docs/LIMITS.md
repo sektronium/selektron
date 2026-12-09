@@ -202,3 +202,21 @@ Each is a finding for the next milestone, not a silent behavior.
 - **RSS measurement scope.** Peak RSS is `ru_maxrss` of the direct child
   process only (`benches/measure.py`); grandchildren such as the mock
   server are excluded. `/usr/bin/time -v` is not installed in this VM.
+
+## Campaign v6 documented trade-offs & scaling notes
+
+- **Port `0` in URLs (`W1-LOW-2`):** rejected fail-closed (`1..=65535`) per
+  owner-approved Option B (`Item 23e`), intentionally prioritized over WHATWG
+  port `0` acceptance.
+- **Post-call re-pinning (`F-W5-P04`):** `audit` continues to execute `tools/list`
+  both before and after every sent call (`4N+1` total lists for `N` minimal tools)
+  to guarantee immediate mid-call rug-pull detection.
+- **Large-server audit scaling (`F-W3-P04`, `F-W5-P05`, `F-W5-P06`):** `ManifestIndex`
+  eliminates the O(T^3) linear `Manifest::find` bottleneck, and Stage-2 `allow_tools` /
+  `deny_tools` use pre-indexed O(1) `HashSet`s (`F-W5-P02`). `Manifest::from_json`
+  remains fast (~22 ms at T=3000) and `decisions.jsonl` / `AuditState` memory scales
+  linearly (~3-4 KiB/tool; RSS stays under 20 MiB up to ~3,000 tools).
+- **Performance gates (`F-W3-P01`, `F-W3-P02`, `F-W3-P06`, `F-W5-P01`):**
+  `benches/run_perf_gates.sh` reports `load1`/`load5` and active `cargo`/`rustc`
+  process counts alongside G1-G4 and G12, and `perf_gates` reports both bare
+  `evaluate()` (G6/G7) and manifest-backed `evaluate()` at T=500.

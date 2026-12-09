@@ -1,0 +1,65 @@
+[package]
+name = "selektron-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone fuzzing workspace (not a member of the 3-crate selektron workspace).
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+selektron-core = { path = "../crates/selektron-core" }
+selektron-ssrf = { path = "../crates/selektron-ssrf" }
+
+[[bin]]
+name = "fuzz_parse_strict"
+path = "fuzz_targets/fuzz_parse_strict.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_evaluate_json"
+path = "fuzz_targets/fuzz_evaluate_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_canonicalize"
+path = "fuzz_targets/fuzz_canonicalize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ssrf"
+path = "fuzz_targets/fuzz_ssrf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_redact_secrets"
+path = "fuzz_targets/fuzz_redact_secrets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_audit_markers"
+path = "fuzz_targets/fuzz_audit_markers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_path_traversal"
+path = "fuzz_targets/fuzz_path_traversal.rs"
+test = false
+doc = false
+bench = false

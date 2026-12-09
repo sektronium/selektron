@@ -8,6 +8,7 @@ use std::fmt;
 
 /// Errors from the strict JSON parser ([`crate::json`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JsonError {
     /// An object contains the same key twice.
     DuplicateKey {
@@ -105,6 +106,7 @@ impl std::error::Error for JsonError {}
 
 /// Top-level error for `selektron-core` operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CoreError {
     /// Strict JSON parsing / canonicalization failure.
     Json(JsonError),

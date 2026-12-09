@@ -9,11 +9,17 @@ before and after every probed call, and enforces a policy on tool
 arguments. Anything ambiguous fails closed: it is a DENY or a structured
 error, never a silent ALLOW.
 
-- One binary, zero runtime dependencies (static musl build).
+- One binary, zero runtime dependencies (static musl build, MSRV Rust `1.88`).
 - `#![forbid(unsafe_code)]` in all crates; `selektron-ssrf` is
   `#![no_std]` with zero dependencies.
+- Zero-DOM `JsonTape` + `CompiledPolicy::evaluate_tape` (`> 1.3M` full wire
+  JSON-to-verdict calls/s on 1 core, sub-microsecond `p50`) for embedded Rust
+  proxies and gateways.
+- HTTP DNS-rebinding TOCTOU immunity (`PinnedResolver`) and atomic group-commit
+  `sync_data()` durability for all audit artifacts.
 - Deterministic exit codes 0–4, machine-readable outputs
-  (`decisions.jsonl`, `findings.json`, `report.md`, SARIF 2.1.0).
+  (`decisions.jsonl`, `findings.json`, `report.md`, SARIF 2.1.0), plus
+  CycloneDX 1.5 SBOM and OIDC build-provenance attestations on releases.
 - GitHub Action with zero Python on the runner.
 
 > **Honest scope.** What selektron blocks, what it only detects in
@@ -27,9 +33,12 @@ error, never a silent ALLOW.
 
 ### Install from a release
 
-Release `v0.1.0` will be published by CI (`release.yml`) with the static musl
-binary and `SHA256SUMS.txt`. Until that release exists, build from source
-(see below) — do not trust a binary from anywhere else.
+Release `v0.1.0` (Production-Hardened Preview — see [`ROADMAP.md`](ROADMAP.md)
+for the path to `v1.0.0` Stable and LTS) is published exclusively by CI
+(`release.yml`) with the static musl binary, CycloneDX 1.5 SBOM
+(`selektron-v0.1.0-sbom.cdx.json`), `SHA256SUMS.txt`, and OIDC build-provenance
+attestations. Until that release exists, build from source (see below) — do not
+trust a binary from anywhere else.
 
 ```sh
 curl -fsSLO https://github.com/sektronium/selektron/releases/download/v0.1.0/selektron-x86_64-unknown-linux-musl
@@ -180,10 +189,11 @@ commit SHA.
 
 | Capability | Detail |
 | ---------- | ------ |
-| Transports | stdio, Streamable HTTP, Legacy HTTP+SSE. MCP revisions `2024-11-05`, `2025-03-26`, `2025-06-18` only; anything else is a transport error. |
-| Policy engine | 5 stages: structural envelope/limits, tool allow/deny, pin integrity (anti-rug-pull / anti-shadowing), structural constraints and path confinement, numeric bounds and linear-time regex. |
+| Transports | stdio, Streamable HTTP, Legacy HTTP+SSE with `PinnedResolver` DNS-pinning (blocks DNS-rebinding TOCTOU) and mid-UTF-8 oversize frame resync. MCP revisions `2024-11-05`, `2025-03-26`, `2025-06-18` only. |
+| Policy engine | 5 stages: structural envelope/limits, tool allow/deny, pin integrity (anti-rug-pull / anti-shadowing), structural constraints and path confinement, numeric bounds and linear-time regex. Supports owned DOM (`evaluate_indexed_owned`) and zero-DOM tape (`evaluate_tape`). |
 | Policy composition | `Policy::compose` is associative, commutative, idempotent, and monotonic — composing policies never turns DENY into ALLOW. |
-| SSRF protection | Deterministic IANA special-purpose classification (RFC 1918, loopback, link-local, `169.254.169.254`, CGNAT `100.64.0.0/10`, multicast, IPv4-mapped `::ffff:0:0/96`, NAT64 `64:ff9b::/96` with embedded IPv4 re-evaluation). No heap, no network. |
+| SSRF protection | Deterministic IANA special-purpose classification with compile-time `O(1)` IPv4 first-octet LUT (RFC 1918, loopback, link-local, `169.254.169.254`, CGNAT `100.64.0.0/10`, multicast, IPv4-mapped `::ffff:0:0/96`, NAT64 `64:ff9b::/96` with embedded IPv4 re-evaluation). No heap, no network. |
+| Conformance & fuzzing | External-standard conformance tests (RFC 8259 / JSONTestSuite, RFC 8785 Appendix B JCS, SARIF 2.1.0 structural schema), 246 workspace tests, `proptest` (2,048 cases/property), and standalone 7-target `fuzz/` (`cargo-fuzz`) harness. |
 | Pin / drift | SHA-256 digest (RFC 8785 canonical JSON) of name + description + inputSchema, checked before and after every call. |
 | Audit findings | Tool poisoning markers in tool descriptions, secret-shaped keys in MCP resources, duplicate tool names in pagination, oversize responses. |
 | Reporting | SARIF 2.1.0 with descriptive rule ids (`selektron/tool-drift`, `selektron/arg-policy-violation`, `selektron/ssrf-blocked-ip`, `selektron/audit-finding`, `selektron/intake-error`), every result anchored to a real file/line via `locations`, `driver.version` set to the crate version. |
@@ -214,5 +224,6 @@ results against the baseline are in
   [`SECURITY.md`](SECURITY.md). Never open a public issue for a vuln.
   Lab rule: loopback-strict testing (`127.0.0.1` only), no real
   credentials in tests.
+- Roadmap (`v0.1.0` → `v1.0.0` Stable → LTS): [`ROADMAP.md`](ROADMAP.md).
 - Changes by version: [`CHANGELOG.md`](CHANGELOG.md).
 - License: Apache License 2.0 — see [`LICENSE`](LICENSE).

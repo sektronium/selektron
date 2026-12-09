@@ -1,19 +1,13 @@
 # selektron release
 #
-# Builds the static musl binary, generates SHA256SUMS.txt, attests the
-# build with Artifact Attestations (OIDC), and publishes an immutable
-# release. Releases are built ONLY here, never from a local disk.
+# Builds the static musl binary, generates CycloneDX 1.5 SBOM and
+# SHA256SUMS.txt, attests release artifacts with Artifact Attestations (OIDC),
+# and publishes an immutable release. Releases are built ONLY here, never from
+# a local disk.
 #
 # Intent: releases are immutable. If a release for the tag already exists,
 # this workflow fails closed instead of overwriting assets — cut a new
-# patch version instead. (GitHub's "immutable releases" setting, when
-# enabled on the repository, enforces the same rule server-side.)
-#
-# No local paths in the binary: --remap-path-prefix cannot be committed
-# portably in .cargo/config.toml (it needs the absolute checkout path),
-# so the build step below sets it via RUSTFLAGS; the "verify no local
-# paths" step fails the build if a workspace path still appears in the
-# binary strings.
+# patch version instead.
 name: Release
 
 on:
@@ -76,8 +70,7 @@ jobs:
 
       - name: Build static musl binary
         # Two remaps: the workspace (else workspace file paths leak) and
-        # the cargo registry (else dependency panic-location paths under
-        # the runner's cargo registry leak — 186 strings without it).
+        # the cargo registry (else dependency panic-location paths leak).
         run: |
           set -euo pipefail
           export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=selektron --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=cargo-registry"
@@ -107,18 +100,24 @@ jobs:
           fi
           "${bin}" hygiene
 
-      - name: Prepare release assets
+      - name: Prepare release assets & CycloneDX 1.5 SBOM
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
           dir="target/x86_64-unknown-linux-musl/release"
           cp "${dir}/selektron" "${dir}/selektron-x86_64-unknown-linux-musl"
-          (cd "${dir}" && sha256sum selektron-x86_64-unknown-linux-musl > SHA256SUMS.txt)
+          ver="${TAG#v}"
+          python3 scripts/generate_sbom.py Cargo.lock "${dir}/selektron-${TAG}-sbom.cdx.json" "${ver}"
+          (cd "${dir}" && sha256sum selektron-x86_64-unknown-linux-musl "selektron-${TAG}-sbom.cdx.json" > SHA256SUMS.txt)
           cat "${dir}/SHA256SUMS.txt"
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
-          subject-path: "target/x86_64-unknown-linux-musl/release/selektron-x86_64-unknown-linux-musl"
+          subject-path: |
+            target/x86_64-unknown-linux-musl/release/selektron-x86_64-unknown-linux-musl
+            target/x86_64-unknown-linux-musl/release/selektron-*-sbom.cdx.json
 
       - name: Create release
         env:
@@ -129,4 +128,5 @@ jobs:
           target="$(git rev-list -n 1 "${TAG}")"
           gh release create "${TAG}" --target "${target}" --title "selektron ${TAG}" --generate-notes \
             "target/x86_64-unknown-linux-musl/release/selektron-x86_64-unknown-linux-musl" \
+            "target/x86_64-unknown-linux-musl/release/selektron-${TAG}-sbom.cdx.json" \
             "target/x86_64-unknown-linux-musl/release/SHA256SUMS.txt"

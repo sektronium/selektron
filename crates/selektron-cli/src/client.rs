@@ -6,15 +6,17 @@
 //! ([`MCP_PROTOCOL_VERSIONS`]): any other version is a transport /
 //! protocol error (exit 3).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::sync::Arc;
 
 use selektron_core::{
-    json_to_serde, redact_secrets, redact_tool_name, JsonValue, ToolDefinition,
+    canonicalize, redact_secrets, redact_tool_name, tool_digest, JsonValue, ToolDefinition,
     MCP_PROTOCOL_VERSIONS, VERSION,
 };
 
 use crate::errors::CliError;
-use crate::transport::{McpTransport, TransportError};
+use crate::transport::{CachedRpcResult, McpTransport, TransportError};
 
 /// A resource listed by `resources/list` (only the fields the audit uses).
 #[derive(Debug, Clone)]
@@ -28,9 +30,30 @@ pub struct ResourceInfo {
 /// forever.
 const MAX_PAGES: usize = 100;
 
+/// Cached tool definition + verified RFC 8785 digest from an unchanged
+/// byte-for-byte `tools/list` wire snapshot (V12-PERF: Arc refcount bump,
+/// zero deep clones of `inputSchema` and zero duplicate SHA-256 passes).
+pub struct CachedToolEntry {
+    pub definition: Arc<ToolDefinition>,
+    pub digest: Option<String>,
+}
+
+/// Outcome of an audit re-pin `tools/list` call (V8+V12-PERF).
+pub enum AuditListOutcome {
+    Unchanged(Option<CachedToolEntry>),
+    Changed(Vec<ToolDefinition>),
+}
+
+struct VerifiedListSnapshot {
+    raw_result: Vec<u8>,
+    by_name: HashMap<String, Arc<ToolDefinition>>,
+    digests: HashMap<String, String>,
+}
+
 pub struct McpClient {
     transport: Box<dyn McpTransport>,
     next_id: u64,
+    verified_list_snapshot: Option<VerifiedListSnapshot>,
 }
 
 impl McpClient {
@@ -39,6 +62,7 @@ impl McpClient {
         Self {
             transport,
             next_id: 1,
+            verified_list_snapshot: None,
         }
     }
 
@@ -101,8 +125,9 @@ impl McpClient {
                 CliError::transport("initialize result has no protocolVersion string")
             })?;
         if !MCP_PROTOCOL_VERSIONS.contains(&version) {
+            let safe_ver = redact_secrets(version);
             return Err(CliError::transport(format!(
-                "server protocolVersion {version:?} is not in the allowlist {:?}",
+                "server protocolVersion {safe_ver:?} is not in the allowlist {:?}",
                 MCP_PROTOCOL_VERSIONS
             )));
         }
@@ -110,77 +135,155 @@ impl McpClient {
         Ok(version.to_string())
     }
 
-    /// Paginated `tools/list`. Duplicate tool names across pages and a
-    /// repeated cursor are protocol errors (exit 3).
+    fn parse_tools_page(
+        result: JsonValue,
+        seen_names: &mut HashSet<String>,
+        tools: &mut Vec<ToolDefinition>,
+    ) -> Result<Option<String>, CliError> {
+        let JsonValue::Object(entries) = result else {
+            return Err(CliError::transport("tools/list result is not an object"));
+        };
+        let mut listed_opt: Option<Vec<JsonValue>> = None;
+        let mut next_cursor: Option<String> = None;
+        for (k, v) in entries {
+            if k == "tools" {
+                if let JsonValue::Array(items) = v {
+                    listed_opt = Some(items);
+                }
+            } else if k == "nextCursor" {
+                if let JsonValue::String(s) = v {
+                    next_cursor = Some(s);
+                }
+            }
+        }
+        let listed = listed_opt
+            .ok_or_else(|| CliError::transport("tools/list result has no `tools` array"))?;
+        tools.reserve(listed.len());
+        seen_names.reserve(listed.len());
+        for item in listed {
+            let JsonValue::Object(fields) = item else {
+                return Err(CliError::transport("tools/list entry is not an object"));
+            };
+            let mut name_opt: Option<String> = None;
+            let mut desc_opt: Option<String> = None;
+            let mut schema_val: Option<JsonValue> = None;
+            for (fk, fv) in fields {
+                match fk.as_str() {
+                    "name" => {
+                        if let JsonValue::String(s) = fv {
+                            name_opt = Some(s);
+                        }
+                    }
+                    "description" => {
+                        if let JsonValue::String(s) = fv {
+                            desc_opt = Some(s);
+                        }
+                    }
+                    "inputSchema" => {
+                        schema_val = Some(fv);
+                    }
+                    _ => {}
+                }
+            }
+            let name = name_opt
+                .ok_or_else(|| CliError::transport("tools/list entry has no `name` string"))?;
+            if name.is_empty() {
+                return Err(CliError::transport(
+                    "tools/list entry has an empty `name` string",
+                ));
+            }
+            if !seen_names.insert(name.clone()) {
+                let safe_name = redact_tool_name(&name);
+                return Err(CliError::transport(format!(
+                    "duplicate tool name {safe_name:?} in tools/list pagination"
+                )));
+            }
+            let description = match desc_opt {
+                Some(d) => d,
+                None => {
+                    let safe_name = redact_tool_name(&name);
+                    eprintln!(
+                        "selektron: warning: tool {safe_name:?} omitted `description` in tools/list (pinned as empty string)"
+                    );
+                    String::new()
+                }
+            };
+            let input_schema = match schema_val {
+                Some(schema @ JsonValue::Object(_)) => schema,
+                Some(_) => {
+                    let safe_name = redact_tool_name(&name);
+                    return Err(CliError::transport(format!(
+                        "tools/list entry {safe_name:?} has non-object `inputSchema`"
+                    )));
+                }
+                None => {
+                    let safe_name = redact_tool_name(&name);
+                    return Err(CliError::transport(format!(
+                        "tools/list entry {safe_name:?} has no `inputSchema` object"
+                    )));
+                }
+            };
+            tools.push(ToolDefinition {
+                name,
+                description,
+                input_schema,
+            });
+        }
+        Ok(next_cursor)
+    }
+
+    /// Paginated `tools/list` using zero-clone move semantics (V8-PERF).
     pub fn list_tools(&mut self) -> Result<Vec<ToolDefinition>, CliError> {
         let mut tools: Vec<ToolDefinition> = Vec::new();
         let mut seen_names: HashSet<String> = HashSet::new();
         let mut seen_cursors: HashSet<String> = HashSet::new();
         let mut cursor: Option<String> = None;
-        for _ in 0..MAX_PAGES {
-            let params = match &cursor {
-                Some(cursor) => serde_json::json!({"cursor": cursor}),
-                None => serde_json::json!({}),
-            };
-            let result = self.call("tools/list", params)?;
-            let listed = result
-                .get("tools")
-                .and_then(|tools| match tools {
-                    JsonValue::Array(items) => Some(items),
-                    _ => None,
-                })
-                .ok_or_else(|| CliError::transport("tools/list result has no `tools` array"))?;
-            for item in listed {
-                let name = item
-                    .get("name")
-                    .and_then(JsonValue::as_str)
-                    .ok_or_else(|| CliError::transport("tools/list entry has no `name` string"))?
-                    .to_string();
-                if name.is_empty() {
-                    return Err(CliError::transport(
-                        "tools/list entry has an empty `name` string",
-                    ));
-                }
-                if !seen_names.insert(name.clone()) {
-                    let safe_name = redact_tool_name(&name);
-                    return Err(CliError::transport(format!(
-                        "duplicate tool name {safe_name:?} in tools/list pagination"
-                    )));
-                }
-                let description = item
-                    .get("description")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                // Item 19 (REL-3): missing or non-object `inputSchema` is a protocol
-                // error (exit 3), never silently defaulted to `{}`.
-                let input_schema = match item.get("inputSchema") {
-                    Some(schema @ JsonValue::Object(_)) => schema.clone(),
-                    Some(_) => {
-                        let safe_name = redact_tool_name(&name);
-                        return Err(CliError::transport(format!(
-                            "tools/list entry {safe_name:?} has non-object `inputSchema`"
-                        )));
+        for page in 0..MAX_PAGES {
+            let (result, raw_result) = if page == 0 {
+                let id = self.next_id;
+                self.next_id += 1;
+                let req_json = format!(
+                    "{{\"id\":{id},\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"params\":{{}}}}"
+                );
+                match self
+                    .transport
+                    .request_cached_result(id, &req_json, None)
+                    .map_err(|err| CliError::transport(redact_secrets(&err.to_string())))?
+                {
+                    CachedRpcResult::Parsed { result, raw_result } => (result, raw_result),
+                    CachedRpcResult::Unchanged => {
+                        return Err(CliError::transport("unexpected unchanged tools/list"));
                     }
-                    None => {
-                        let safe_name = redact_tool_name(&name);
-                        return Err(CliError::transport(format!(
-                            "tools/list entry {safe_name:?} has no `inputSchema` object"
-                        )));
-                    }
+                }
+            } else {
+                let params = match &cursor {
+                    Some(c) => serde_json::json!({"cursor": c}),
+                    None => serde_json::json!({}),
                 };
-                tools.push(ToolDefinition {
-                    name,
-                    description,
-                    input_schema,
-                });
-            }
-            let next = result
-                .get("nextCursor")
-                .and_then(JsonValue::as_str)
-                .map(str::to_string);
+                (self.call("tools/list", params)?, None)
+            };
+            let next = Self::parse_tools_page(result, &mut seen_names, &mut tools)?;
             match next {
-                None => return Ok(tools),
+                None => {
+                    if page == 0 {
+                        if let Some(raw) = raw_result {
+                            let mut by_name = HashMap::with_capacity(tools.len());
+                            for t in &tools {
+                                by_name.insert(t.name.clone(), Arc::new(t.clone()));
+                            }
+                            self.verified_list_snapshot = Some(VerifiedListSnapshot {
+                                raw_result: raw,
+                                by_name,
+                                digests: HashMap::new(),
+                            });
+                        } else {
+                            self.verified_list_snapshot = None;
+                        }
+                    } else {
+                        self.verified_list_snapshot = None;
+                    }
+                    return Ok(tools);
+                }
                 Some(next) => {
                     if !seen_cursors.insert(next.clone()) {
                         return Err(CliError::transport(
@@ -194,6 +297,92 @@ impl McpClient {
         Err(CliError::transport(
             "tools/list pagination exceeded the page cap",
         ))
+    }
+
+    /// Re-list tools during `audit` with exact-bytes snapshot verification
+    /// (V8-PERF): ALWAYS executes a real `tools/list` wire RPC (`4N+1` count
+    /// preserved), returning `Unchanged` in microseconds iff the live `"result"`
+    /// JSON bytes match the last strictly-parsed snapshot byte-for-byte.
+    pub fn list_tools_for_audit(
+        &mut self,
+        target_name: &str,
+    ) -> Result<AuditListOutcome, CliError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req_json = format!(
+            "{{\"id\":{id},\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"params\":{{}}}}"
+        );
+        let expected = self
+            .verified_list_snapshot
+            .as_ref()
+            .map(|s| s.raw_result.as_slice());
+        match self
+            .transport
+            .request_cached_result(id, &req_json, expected)
+            .map_err(|err| CliError::transport(redact_secrets(&err.to_string())))?
+        {
+            CachedRpcResult::Unchanged => {
+                let entry = self.verified_list_snapshot.as_mut().and_then(|snap| {
+                    let def = snap.by_name.get(target_name).map(Arc::clone)?;
+                    let digest = if let Some(d) = snap.digests.get(target_name) {
+                        Some(d.clone())
+                    } else if let Ok(computed) = tool_digest(&def) {
+                        snap.digests
+                            .insert(target_name.to_string(), computed.clone());
+                        Some(computed)
+                    } else {
+                        None
+                    };
+                    Some(CachedToolEntry {
+                        definition: def,
+                        digest,
+                    })
+                });
+                Ok(AuditListOutcome::Unchanged(entry))
+            }
+            CachedRpcResult::Parsed { result, raw_result } => {
+                let mut tools = Vec::new();
+                let mut seen_names = HashSet::new();
+                let mut seen_cursors = HashSet::new();
+                let mut next = Self::parse_tools_page(result, &mut seen_names, &mut tools)?;
+                if next.is_none() {
+                    if let Some(raw) = raw_result {
+                        let mut by_name = HashMap::with_capacity(tools.len());
+                        for t in &tools {
+                            by_name.insert(t.name.clone(), Arc::new(t.clone()));
+                        }
+                        self.verified_list_snapshot = Some(VerifiedListSnapshot {
+                            raw_result: raw,
+                            by_name,
+                            digests: HashMap::new(),
+                        });
+                    } else {
+                        self.verified_list_snapshot = None;
+                    }
+                    return Ok(AuditListOutcome::Changed(tools));
+                }
+                self.verified_list_snapshot = None;
+                for _ in 1..MAX_PAGES {
+                    let Some(c) = next.take() else {
+                        return Ok(AuditListOutcome::Changed(tools));
+                    };
+                    if !seen_cursors.insert(c.clone()) {
+                        return Err(CliError::transport(
+                            "tools/list pagination cursor repeats (truncated or looping listing)",
+                        ));
+                    }
+                    let page_res = self.call("tools/list", serde_json::json!({"cursor": c}))?;
+                    next = Self::parse_tools_page(page_res, &mut seen_names, &mut tools)?;
+                }
+                if next.is_none() {
+                    Ok(AuditListOutcome::Changed(tools))
+                } else {
+                    Err(CliError::transport(
+                        "tools/list pagination exceeded the page cap",
+                    ))
+                }
+            }
+        }
     }
 
     /// Paginated `resources/list`. A server that answers `-32601` (method
@@ -272,12 +461,22 @@ impl McpClient {
     /// `tools/call` with already-sanitized arguments. Returns the whole
     /// `result` object (the caller checks `isError`).
     pub fn call_tool(&mut self, name: &str, args: &JsonValue) -> Result<JsonValue, CliError> {
-        let args_json = json_to_serde(args)
+        // V12-PERF: serialize directly via RFC 8785 `canonicalize(args)` without
+        // cloning into an intermediate `serde_json::Value` BTreeMap tree.
+        let args_json = canonicalize(args)
             .map_err(|e| CliError::transport(format!("serializing tool arguments: {e}")))?;
-        self.call(
-            "tools/call",
-            serde_json::json!({"name": name, "arguments": args_json}),
-        )
+        let name_json = serde_json::to_string(name)
+            .map_err(|e| CliError::transport(format!("serializing tool name: {e}")))?;
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut request_json = String::with_capacity(72 + name_json.len() + args_json.len());
+        let _ = write!(
+            request_json,
+            "{{\"id\":{id},\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{{\"arguments\":{args_json},\"name\":{name_json}}}}}"
+        );
+        self.transport
+            .request(id, &request_json)
+            .map_err(|err| CliError::transport(redact_secrets(&err.to_string())))
     }
 }
 
@@ -462,5 +661,24 @@ mod tests {
             !err.to_string().contains(aws),
             "duplicate resource uri leaked the secret: {err}"
         );
+    }
+
+    #[test]
+    fn w3_med_1_unsupported_protocol_version_error_redacts_server_secret() {
+        let aws = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        let payload = parse_strict(&format!(r#"{{"protocolVersion": "bad-{aws}"}}"#)).unwrap();
+        let mut client = McpClient::new(Box::new(StubTransport { response: payload }));
+        let err = client.initialize().unwrap_err();
+        assert_eq!(err.exit_code(), selektron_core::EXIT_TRANSPORT);
+        let shown = err.to_string();
+        assert!(
+            !shown.contains(aws),
+            "protocolVersion leaked secret: {shown}"
+        );
+        assert!(shown.contains("[REDACTED]"));
+        let clean = parse_strict(r#"{"protocolVersion": "1999-01-01"}"#).unwrap();
+        let mut c2 = McpClient::new(Box::new(StubTransport { response: clean }));
+        let err2 = c2.initialize().unwrap_err();
+        assert!(err2.to_string().contains("1999-01-01"));
     }
 }

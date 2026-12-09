@@ -10,8 +10,9 @@ the `main` branch, and verify them before the first push.
 - **Pull request required.** No direct pushes to `main`. Every change
   lands through a PR with at least one approving review.
 - **Required status checks green:** the `ci.yml` jobs — `fmt`, `clippy`,
-  `test`, `proptest`, `hygiene`, and `dependency-review` (on PRs). A PR
-  must not merge with any of them failing.
+  `test`, `proptest`, `conformance`, `msrv`, `hygiene`, and
+  `dependency-review` (on PRs), plus advisory `cross-platform` checks on
+  macOS and Windows. A PR must not merge with any required check failing.
   - `ci.yml` intentionally omits `paths-ignore` (A-26 / C-02 resolution),
     so docs-only PRs still report required status checks instead of stalling
     in "Expected" state — never weaken or exempt the ruleset.

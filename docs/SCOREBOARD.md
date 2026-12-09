@@ -226,7 +226,7 @@ installs in the benchmark).
 | Tool-poisoning markers / secret-shaped resource keys in audit | **Inside** | Audit findings; mock server carries no markers, so 0 such findings in this run |
 | Streamable HTTP + Legacy HTTP+SSE audit (same-origin, 4 MiB cap, heartbeat cap) | **Inside** (M2 E2E, not re-measured here) | This benchmark is stdio-only; HTTP/SSE parity vs sektron is not comparable (sektron-mcp does not test those transports) |
 | Semantic intent / prompt-injection detection | **Outside** | Neither engine does this; structural gate only |
-| DNS rebinding beyond resolution-time checks | **Outside** | Hostnames are not resolved by the core gate; the transport must resolve and re-check (see `docs/LIMITS.md`) |
+| DNS rebinding (HTTP transport vs pure core gate) | **Inside** (CLI HTTP transport) / **Outside** (core gate) | CLI HTTP transports resolve once and pin validated `SocketAddr`s via `PinnedResolver` (`ureq::Resolver`), eliminating TOCTOU between SSRF check and TCP connect; pure core gate remains network-free |
 | Symlink escapes | **Outside** (lexical gate) | Path checks are lexical; sektron's gate resolves symlinks via `Path.resolve()` — a real difference in depth |
 | MCP resources/read evaluation beyond secret-shaped keys | **Outside** | Only secret-shaped key audit; no content evaluation |
 | Human-gate approval flow | **Outside** | sektron has one (`approval_verifier`); selektron v0.1.0 has none |
@@ -263,3 +263,65 @@ installs in the benchmark).
 - Absolute paths in the results JSON are redacted to `<...>` placeholders:
   hygiene forbids local paths in tracked files, and the recorded commands
   would otherwise embed them.
+
+
+---
+
+## 7. Release-Ready Engine Verification (`v0.1.0-v15`, 2026-12-09)
+
+In addition to the historical v5 vs `sektron v0.1.6` parity run above, the
+final `v0.1.0` release-ready engine (`benches/verify_local.sh`, WSL2 Ubuntu
+24.04 LTS, Intel Core i5, 16 GB RAM, `SOAK_SECS=30`, `RUNS=20`,
+`PROPTEST_CASES=2048`, `#![forbid(unsafe_code)]`, 0 new workspace deps) was
+verified across 8 autonomous stages:
+
+### 7.1 Verification & Conformance Matrix
+
+| Check | Result |
+|---|---|
+| Static invariants (`0 unsafe`, `0` prod `unwrap`/`expect`/`panic!`, 3 crates) | **PASS** |
+| `cargo fmt --check` & `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** (0 warnings) |
+| Workspace tests (`unit` + `E2E` + `adversarial` + `conformance` + `concurrency`) | **246 / 246 PASS** |
+| External conformance suites | RFC 8259 / JSONTestSuite (`y_`, `n_`, strict `i_`), RFC 8785 Appendix B JCS, SARIF 2.1.0 structural schema, `evaluate_tape` 5-stage differential parity |
+| Property-based testing (`proptest`, 13 properties × 2,048 cases) | **13 / 13 PASS** (26,624 cases) |
+| Binary hygiene (`strings` `/home/` or `/Users/`, `selektron hygiene`) | **0 local paths**, hygiene **PASS** |
+| Deterministic CycloneDX 1.5 SBOM (`scripts/generate_sbom.py`) | **138 components**, `Cargo.lock` SHA-256 embedded |
+| Continuous soak (`intake + audit` loop, 30 s) | **0 failures** |
+
+### 7.2 Core Engine Throughput & Latency (100% safe Rust, WSL2)
+
+| Benchmark | Measured (`v15`) | Gate / Note |
+|---|---|---|
+| `CompiledPolicy::evaluate()` (1 core, `G6`/`G7`) | **1.53M–1.91M calls/s** · `p50 657–731 ns` · `p95 705–858 ns` | Gates: `>= 50k/s`, `p95 <= 5,000 ns` |
+| `CompiledPolicy::evaluate_indexed()` + manifest (`T=500` / `T=3,000`) | **660k–823k calls/s** · `p50 1.02–1.16 us` | `O(1)` flat across `T=500..3,000` |
+| `CompiledPolicy::evaluate_indexed_owned()` (in-place sanitize, 1 core) | **1.63M–1.97M calls/s** | Zero deep-clone of `args` |
+| `CompiledPolicy::evaluate_tape()` (`V15-TAPE`: wire `parse_into` + 5-stage policy, 0-DOM) | **1.32M calls/s** · `p50 900 ns` · `p95 1,005 ns` | Full raw JSON -> strict parse -> verdict with 0 DOM allocs |
+| Lock-free multi-core scaling (`8 threads`, `V9-MT`) | **4.40M–5.84M calls/s** | `Send + Sync`, zero locks |
+| Payload + policy (`G8`/`G9`: `100 KiB` / `1 MiB` / `4 MiB`) | **139–169 us** / **1.37–1.65 ms** / **5.54–7.35 ms** | Sub-8 ms on max 4 MiB frame |
+| RFC 8785 `tool_digest` / `canonicalize` / `audit_desc+schema` | **0.89 us** / **0.67 us** / **1.68 us** | Single-pass streaming SHA-256 & L1 marker buckets |
+| Secret redaction (`100 KiB`, `perf_redact`) / SSRF (`perf_ssrf` p95) | **205–227 us** / **847–865 ns** | Fused single-pass scanner & compile-time IPv4 LUT |
+| E2E Scale & RSS (`T=100` → `T=2,000`, `4N+1` RPCs) | `T=100: 0.06 s` · `T=500: 0.30 s` · `T=2,000: 2.74 s` · **`RSS 12.5–12.6 MiB` flat** | `0 KiB` memory growth across 20× tool count |
+
+### 7.3 Strict JSON Parser Head-to-Head (11 Diversified Corpora, 1 core, `0 unsafe`)
+
+Measured in the same release binary (`perf_json_vs_stdlib.rs`) against
+`serde_json::Value` (Rust de facto standard, uses `unsafe`, silently accepts
+duplicate keys) and Python stdlib `json.loads` (C `_json`):
+
+| Corpus | `selektron_tape` / `reuse` (strict, 0 `unsafe`) | `serde_json::Value` | Python `json.loads` (C) | `selektron` vs `serde_json` |
+|---|---|---|---|---|
+| `mcp_tools_500` (118 KiB) | **621.8–742.1 MB/s** | 110.2–136.9 MB/s | 166.0 MB/s | **5.42×–5.65×** |
+| `mcp_pretty` (34.9 KiB) | **748.3–910.5 MB/s** | 279.4–391.9 MB/s | 359.6 MB/s | **2.32×–2.68×** |
+| `numeric_ints` (89.3 KiB) | **443.8–549.4 MB/s** | 327.5–403.4 MB/s | 164.0 MB/s | **1.36×** |
+| `numeric_floats` (122 KiB) | **357.0–447.9 MB/s** | 88.2–106.5 MB/s | 96.0 MB/s | **4.05×–4.21×** |
+| `num_sci_bigint` (62.3 KiB) | **508.7–596.4 MB/s** | 209.3–220.2 MB/s | 124.5 MB/s | **2.43×–2.71×** |
+| `str_plain_100k` (100 KiB) | **14,237–16,369 MB/s** | 4,986–5,088 MB/s | 1,816 MB/s | **2.80×–3.28×** (`14–16 GB/s`) |
+| `str_escaped` (31.8 KiB) | **661–1,001 MB/s** (DOM up to **1,033 MB/s**) | 644–1,047 MB/s | 499.0 MB/s | **0.96×–1.60×** (parity) |
+| `unicode_cjk` (56.2 KiB) | **623.1–635.1 MB/s** | 276.5–288.3 MB/s | 193.5 MB/s | **2.20×–2.25×** |
+| `wide_obj_200` (11.7 KiB) | **401.7–431.5 MB/s** | 189.5–199.9 MB/s | 159.9 MB/s | **2.12×–2.16×** |
+| `deep_nested_60` (681 B) | **335.1–336.2 MB/s** | 119.1–123.3 MB/s | 90.0 MB/s | **2.72×–2.82×** |
+| `api_mixed_real` (63.1 KiB) | **742.2–751.4 MB/s** | 238.8–245.7 MB/s | 179.6 MB/s | **3.06×–3.11×** |
+
+Security rejection microbenchmark (`JSON_SEC_REJECT`): 50-key duplicate object
+rejected in **2.4 us** (`serde_json::Value` silently accepts it); depth-65
+nesting rejected in **0.78–0.89 us**.

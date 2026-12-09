@@ -2,6 +2,7 @@
 name = "selektron-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 description = "selektron command-line interface: intake, audit, ssrf, hygiene over stdio, Streamable HTTP and Legacy HTTP+SSE MCP transports"

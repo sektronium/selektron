@@ -74,6 +74,7 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// Classification of a single address (or, for [`classify_cidr`], of a whole
 /// range: `Public` only when every address in the range is public).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum IpClass {
     /// Globally routable unicast address.
     Public,
@@ -139,6 +140,7 @@ impl fmt::Display for IpClass {
 
 /// Error returned by the `&str` parsers in this crate. Parsing never panics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ParseIpError {
     /// Empty or whitespace-only input.
     EmptyInput,
@@ -410,13 +412,73 @@ const TRANSLATED_BASE: u128 = 0x0000_0000_0000_0000_ffff_0000_0000_0000;
 /// `64:ff9b::/96` (NAT64 well-known prefix, RFC 6052) base as `u128`.
 const NAT64_BASE: u128 = 0x0064_ff9b_0000_0000_0000_0000_0000_0000;
 
+/// Compile-time O(1) dispatch table keyed by IPv4 first octet (V13-PERF),
+/// derived directly from [`V4_NONPUBLIC`] so it can never drift:
+/// - `0` => entire `/8` is `IpClass::Public` (215/256 blocks)
+/// - `1` => entire `/8` is `IpClass::Private` (`10/8`)
+/// - `2` => entire `/8` is `IpClass::Loopback` (`127/8`)
+/// - `3` => entire `/8` is `IpClass::Multicast` (`224..=239`)
+/// - `4` => entire `/8` is `IpClass::Reserved` (`240..=255`)
+/// - `255` => mixed `/8` (`0, 100, 169, 172, 192, 198, 203`), check `V4_NONPUBLIC`.
+const V4_FIRST_OCTET_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut oct = 0usize;
+    while oct < 256 {
+        let lo = (oct as u32) << 24;
+        let hi = lo | 0x00ff_ffff;
+        let mut idx = 0usize;
+        let mut any_overlap = false;
+        let mut full_cover: Option<IpClass> = None;
+        let mut sub_override = false;
+        while idx < V4_NONPUBLIC.len() {
+            let (first, last, class) = V4_NONPUBLIC[idx];
+            if first <= hi && last >= lo {
+                any_overlap = true;
+                if first <= lo && last >= hi {
+                    if full_cover.is_none() && !sub_override {
+                        full_cover = Some(class);
+                    }
+                } else {
+                    sub_override = true;
+                }
+            }
+            idx += 1;
+        }
+        t[oct] = if !any_overlap {
+            0
+        } else if !sub_override {
+            match full_cover {
+                Some(IpClass::Private) => 1,
+                Some(IpClass::Loopback) => 2,
+                Some(IpClass::Multicast) => 3,
+                Some(IpClass::Reserved) => 4,
+                _ => 255,
+            }
+        } else {
+            255
+        };
+        oct += 1;
+    }
+    t
+};
+
+#[inline]
 fn v4_class(value: u32) -> IpClass {
-    for (first, last, class) in V4_NONPUBLIC {
-        if value >= *first && value <= *last {
-            return *class;
+    match V4_FIRST_OCTET_LUT[(value >> 24) as usize] {
+        0 => IpClass::Public,
+        1 => IpClass::Private,
+        2 => IpClass::Loopback,
+        3 => IpClass::Multicast,
+        4 => IpClass::Reserved,
+        _ => {
+            for (first, last, class) in V4_NONPUBLIC {
+                if value >= *first && value <= *last {
+                    return *class;
+                }
+            }
+            IpClass::Public
         }
     }
-    IpClass::Public
 }
 
 /// Classify an IPv4 address.
@@ -491,11 +553,19 @@ pub fn parse_ip(input: &str) -> Result<IpAddr, ParseIpError> {
 /// DNS names and anything unparsable.
 #[must_use]
 pub fn parse_ip_lenient(input: &str) -> Option<IpAddr> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() > 45 {
+        return None;
+    }
+    // V11-PERF: every valid IPv4 / inet_aton literal starts with an ASCII digit
+    // (`0..=9`), and every valid IPv6 literal contains `:`. Ordinary DNS
+    // hostnames (`example.com`, `api.github.com`) fail in ~2 ns without
+    // invoking `IpAddr::from_str` or `split('.')`.
+    if !bytes[0].is_ascii_digit() && !bytes.contains(&b':') {
+        return None;
+    }
     if let Ok(addr) = input.parse::<IpAddr>() {
         return Some(addr);
-    }
-    if input.is_empty() || input.len() > 45 {
-        return None;
     }
     let mut parts = [""; 4];
     let mut count = 0;
@@ -551,7 +621,11 @@ fn parse_inet_aton_part(s: &str) -> Option<u32> {
         return None;
     }
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // W1-HIGH-3: per WHATWG IPv4 number parser, bare `0x`/`0X` evaluates to 0.
+        if hex.is_empty() {
+            return Some(0);
+        }
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         u32::from_str_radix(hex, 16).ok()

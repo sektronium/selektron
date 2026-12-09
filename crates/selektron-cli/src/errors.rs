@@ -19,7 +19,7 @@ impl CliError {
     pub fn transport(message: impl Into<String>) -> Self {
         Self {
             exit_code: selektron_core::EXIT_TRANSPORT,
-            message: message.into(),
+            message: selektron_core::redact_secrets(&message.into()),
         }
     }
 

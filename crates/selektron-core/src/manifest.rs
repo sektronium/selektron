@@ -6,13 +6,15 @@
 //! tool definitions are untrusted input, so any mismatch is drift.
 
 use crate::audit::{
-    redact_secrets, redact_tool_name, Finding, Location, Severity, RULE_TOOL_DRIFT,
+    redact_secrets, redact_secrets_cow, redact_tool_name, redact_tool_name_cow, Finding, Location,
+    Severity, RULE_AUDIT_FINDING, RULE_TOOL_DRIFT,
 };
 use crate::error::CoreError;
-use crate::json::{canonicalize, json_to_serde, parse_strict, sha256_hex, JsonValue};
+use crate::json::{digest_tool_fields, json_into_serde, parse_strict, JsonValue};
+use crate::unicode_tables::normalize_nfc;
 use crate::MAX_PAYLOAD_BYTES;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Current (and only) supported manifest schema version.
 pub const MANIFEST_VERSION: u32 = 1;
@@ -66,7 +68,7 @@ impl Manifest {
             });
         }
         let value = parse_strict(input)?;
-        let serde_value = json_to_serde(&value)?;
+        let serde_value = json_into_serde(value)?;
         let manifest: Manifest = serde_json::from_value(serde_value)
             .map_err(|e| CoreError::Manifest(format!("manifest schema: {e}")))?;
         manifest.validate()?;
@@ -110,30 +112,262 @@ impl Manifest {
         Ok(())
     }
 
-    /// Look up a pinned tool by name.
+    /// Look up a pinned tool by name (exact first, then NFC canonical match for W5-D).
     #[must_use]
     pub fn find(&self, name: &str) -> Option<&ToolPin> {
-        self.tools.iter().find(|t| t.name == name)
+        if let Some(pin) = self.tools.iter().find(|t| t.name == name) {
+            return Some(pin);
+        }
+        let norm = normalize_nfc(name);
+        self.tools.iter().find(|t| normalize_nfc(&t.name) == norm)
     }
+
+    /// Build an O(1) lookup index over this manifest's pins (F-W3-P04).
+    #[must_use]
+    pub fn index(&self) -> ManifestIndex {
+        ManifestIndex::new(self)
+    }
+
+    /// Check internal self-consistency of stored pins (W4-MED-1 + W2-L-6).
+    /// Zero-clone streaming SHA-256; parallelizes across cores via
+    /// `std::thread::scope` for large manifests (`>= 256` tools) while
+    /// preserving deterministic finding order (V8-CONCURRENCY).
+    #[must_use]
+    pub fn check_self_consistency(&self, location: &Location) -> Vec<Finding> {
+        let names: HashSet<&str> = self.tools.iter().map(|t| t.name.as_str()).collect();
+        let check_slice = |slice: &[ToolPin]| -> Vec<Finding> {
+            let mut local = Vec::new();
+            for pin in slice {
+                let safe_name = redact_tool_name_cow(&pin.name);
+                if safe_name.as_ref() != pin.name && names.contains(safe_name.as_ref()) {
+                    local.push(
+                        Finding::new(
+                            RULE_AUDIT_FINDING,
+                            Severity::Medium,
+                            format!(
+                                "manifest contains duplicate raw and redacted pins for tool {:?}",
+                                safe_name
+                            ),
+                            location.clone(),
+                        )
+                        .with_cwe("CWE-20"),
+                    );
+                }
+                let is_redacted = pin.name.contains("[REDACTED]")
+                    || pin.description.contains("[REDACTED]")
+                    || json_contains_redacted(&pin.input_schema);
+                if !is_redacted {
+                    if let Ok(computed) =
+                        digest_tool_fields(&pin.name, &pin.description, &pin.input_schema)
+                    {
+                        if computed != pin.digest {
+                            local.push(
+                                Finding::new(
+                                    RULE_TOOL_DRIFT,
+                                    Severity::High,
+                                    format!(
+                                        "manifest pin {:?} is internally inconsistent (stored fields digest {}, recorded digest {})",
+                                        safe_name, computed, pin.digest
+                                    ),
+                                    location.clone(),
+                                )
+                                .with_cwe("CWE-829"),
+                            );
+                        }
+                    }
+                }
+            }
+            local
+        };
+
+        if self.tools.len() < 256 {
+            return check_slice(&self.tools);
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(1);
+        if workers <= 1 {
+            return check_slice(&self.tools);
+        }
+        let chunk_size = self.tools.len().div_ceil(workers);
+        let check_fn = &check_slice;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .tools
+                .chunks(chunk_size)
+                .map(|chunk| scope.spawn(move || check_fn(chunk)))
+                .collect();
+            let mut findings = Vec::new();
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    findings.extend(part);
+                }
+            }
+            findings
+        })
+    }
+}
+
+/// Pre-indexed O(1) lookup table over a [`Manifest`] (F-W3-P04), eliminating
+/// the O(T^3) linear scan during large-server `audit` runs while preserving
+/// exact pin/drift semantics including redacted and NFC-normalized names.
+#[derive(Debug, Clone)]
+pub struct ManifestIndex {
+    by_name: HashMap<String, usize>,
+    by_nfc: HashMap<String, usize>,
+}
+
+impl ManifestIndex {
+    /// Index every tool pin in `manifest` in O(T) time.
+    ///
+    /// V12-PERF: `by_nfc` is populated only for non-ASCII pin names (Unicode
+    /// NFC never maps a non-ASCII string to pure ASCII), cutting memory and
+    /// allocation count in half for standard ASCII manifests.
+    #[must_use]
+    pub fn new(manifest: &Manifest) -> Self {
+        let mut by_name = HashMap::with_capacity(manifest.tools.len());
+        let mut by_nfc = HashMap::new();
+        for (idx, pin) in manifest.tools.iter().enumerate() {
+            by_name.entry(pin.name.clone()).or_insert(idx);
+            if !pin.name.is_ascii() {
+                let norm = normalize_nfc(&pin.name);
+                by_nfc.entry(norm.into_owned()).or_insert(idx);
+            }
+        }
+        Self { by_name, by_nfc }
+    }
+
+    /// Look up a pin by exact or NFC-normalized name in O(1).
+    #[must_use]
+    pub fn find<'a>(&self, manifest: &'a Manifest, name: &str) -> Option<&'a ToolPin> {
+        if let Some(&idx) = self.by_name.get(name) {
+            return manifest.tools.get(idx);
+        }
+        if self.by_nfc.is_empty() || name.is_ascii() {
+            return None;
+        }
+        let norm = normalize_nfc(name);
+        self.by_nfc
+            .get(norm.as_ref())
+            .and_then(|&idx| manifest.tools.get(idx))
+    }
+
+    /// O(1) check whether a live tool name (raw or redacted) is pinned.
+    #[must_use]
+    pub fn contains_name(&self, name: &str) -> bool {
+        if self.by_name.contains_key(name) {
+            return true;
+        }
+        if self.by_nfc.is_empty() || name.is_ascii() {
+            return false;
+        }
+        let norm = normalize_nfc(name);
+        self.by_nfc.contains_key(norm.as_ref())
+    }
+
+    /// Verify one tool definition in O(1) lookup time using this index.
+    /// Lazy redaction: skips `redact_tool_name` / `redact_secrets` when the raw
+    /// tool name hits the index directly (99.9% of calls, V8-PERF).
+    pub fn verify_pin(
+        &self,
+        manifest: &Manifest,
+        definition: &ToolDefinition,
+    ) -> Result<PinResult, CoreError> {
+        let actual = tool_digest(definition)?;
+        Ok(self.verify_pin_with_digest(manifest, &definition.name, actual))
+    }
+
+    /// Verify a tool pin using a caller-verified RFC 8785 digest (V12-PERF),
+    /// eliminating duplicate SHA-256 passes when the live `tools/list` wire
+    /// snapshot has already been verified byte-for-byte.
+    #[must_use]
+    pub fn verify_pin_with_digest(
+        &self,
+        manifest: &Manifest,
+        tool_name: &str,
+        actual: String,
+    ) -> PinResult {
+        let pin = self
+            .find(manifest, tool_name)
+            .or_else(|| {
+                let unique = redact_tool_name_cow(tool_name);
+                if unique.as_ref() != tool_name {
+                    self.find(manifest, unique.as_ref())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                let legacy = redact_secrets_cow(tool_name);
+                if legacy.as_ref() != tool_name {
+                    let p = self.find(manifest, legacy.as_ref())?;
+                    if p.digest == actual {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                let legacy = redact_secrets_cow(tool_name);
+                if legacy.as_ref() != tool_name {
+                    self.find(manifest, legacy.as_ref())
+                } else {
+                    None
+                }
+            });
+        match pin {
+            None => PinResult::NotPinned,
+            Some(pin) if pin.digest == actual => PinResult::Match { digest: actual },
+            Some(pin) => PinResult::Drift {
+                expected: pin.digest.clone(),
+                actual,
+            },
+        }
+    }
+}
+
+/// Iterative stack-safe check for `"[REDACTED]"` inside a `JsonValue` schema
+/// (V9-STAB: immune to stack overflow even on deeply nested programmatic ASTs).
+fn json_contains_redacted(value: &JsonValue) -> bool {
+    let mut stack: Vec<&JsonValue> = vec![value];
+    while let Some(node) = stack.pop() {
+        match node {
+            JsonValue::String(s) => {
+                if s.contains("[REDACTED]") {
+                    return true;
+                }
+            }
+            JsonValue::Array(items) => {
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            JsonValue::Object(entries) => {
+                for (k, v) in entries {
+                    if k.contains("[REDACTED]") {
+                        return true;
+                    }
+                    stack.push(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Compute the pin digest of a tool definition: SHA-256 hex of the RFC 8785
 /// canonical form of `{name, description, input_schema}`. Key order in the
 /// input does not affect the digest.
 pub fn tool_digest(definition: &ToolDefinition) -> Result<String, CoreError> {
-    let canonical_object = JsonValue::Object(vec![
-        (
-            "name".to_string(),
-            JsonValue::String(definition.name.clone()),
-        ),
-        (
-            "description".to_string(),
-            JsonValue::String(definition.description.clone()),
-        ),
-        ("input_schema".to_string(), definition.input_schema.clone()),
-    ]);
-    let canonical = canonicalize(&canonical_object)?;
-    Ok(sha256_hex(canonical.as_bytes()))
+    digest_tool_fields(
+        &definition.name,
+        &definition.description,
+        &definition.input_schema,
+    )
 }
 
 /// Outcome of verifying one tool definition against a manifest.
@@ -166,18 +400,35 @@ pub fn verify_pin(
     definition: &ToolDefinition,
 ) -> Result<PinResult, CoreError> {
     let actual = tool_digest(definition)?;
-    let unique_redacted = redact_tool_name(&definition.name);
-    let legacy_redacted = redact_secrets(&definition.name);
     let pin = manifest
         .find(&definition.name)
-        .or_else(|| manifest.find(&unique_redacted))
         .or_else(|| {
-            manifest
-                .tools
-                .iter()
-                .find(|t| t.name == legacy_redacted && t.digest == actual)
+            let unique = redact_tool_name_cow(&definition.name);
+            if unique.as_ref() != definition.name {
+                manifest.find(unique.as_ref())
+            } else {
+                None
+            }
         })
-        .or_else(|| manifest.find(&legacy_redacted));
+        .or_else(|| {
+            let legacy = redact_secrets_cow(&definition.name);
+            if legacy.as_ref() != definition.name {
+                manifest
+                    .tools
+                    .iter()
+                    .find(|t| t.name == legacy.as_ref() && t.digest == actual)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            let legacy = redact_secrets_cow(&definition.name);
+            if legacy.as_ref() != definition.name {
+                manifest.find(legacy.as_ref())
+            } else {
+                None
+            }
+        });
     match pin {
         None => Ok(PinResult::NotPinned),
         Some(pin) if pin.digest == actual => Ok(PinResult::Match { digest: actual }),
@@ -189,15 +440,32 @@ pub fn verify_pin(
 }
 
 fn redact_json_secrets(value: &JsonValue) -> JsonValue {
+    redact_json_secrets_bounded(value, 0)
+}
+
+/// Depth-bounded secret redaction over a `JsonValue` schema (V11-STAB: immune
+/// to stack overflow even on deeply nested programmatic ASTs).
+fn redact_json_secrets_bounded(value: &JsonValue, depth: usize) -> JsonValue {
+    if depth > crate::MAX_JSON_DEPTH {
+        return JsonValue::Null;
+    }
     match value {
         JsonValue::String(s) => JsonValue::String(redact_secrets(s)),
-        JsonValue::Array(items) => {
-            JsonValue::Array(items.iter().map(redact_json_secrets).collect())
-        }
+        JsonValue::Array(items) => JsonValue::Array(
+            items
+                .iter()
+                .map(|item| redact_json_secrets_bounded(item, depth + 1))
+                .collect(),
+        ),
         JsonValue::Object(entries) => {
             let mut out: Vec<(String, JsonValue)> = entries
                 .iter()
-                .map(|(k, v)| (redact_tool_name(k), redact_json_secrets(v)))
+                .map(|(k, v)| {
+                    (
+                        redact_tool_name(k),
+                        redact_json_secrets_bounded(v, depth + 1),
+                    )
+                })
                 .collect();
             out.sort_by(|(a, _), (b, _)| a.cmp(b));
             JsonValue::Object(out)
@@ -236,14 +504,79 @@ impl Manifest {
         definitions: &[ToolDefinition],
         location: &Location,
     ) -> Result<Vec<Finding>, CoreError> {
+        let index = ManifestIndex::new(self);
+        let verify_results: Vec<PinResult> = if definitions.len() >= 256 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().min(8))
+                .unwrap_or(1);
+            if workers > 1 {
+                let chunk_size = definitions.len().div_ceil(workers);
+                let idx_ref = &index;
+                let parts: Vec<Result<Vec<PinResult>, CoreError>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = definitions
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            scope.spawn(move || {
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for def in chunk {
+                                    out.push(idx_ref.verify_pin(self, def)?);
+                                }
+                                Ok(out)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                Err(CoreError::Manifest(
+                                    "parallel pin verification worker failed".to_string(),
+                                ))
+                            })
+                        })
+                        .collect()
+                });
+                let mut flat = Vec::with_capacity(definitions.len());
+                for part in parts {
+                    flat.extend(part?);
+                }
+                flat
+            } else {
+                let mut flat = Vec::with_capacity(definitions.len());
+                for def in definitions {
+                    flat.push(index.verify_pin(self, def)?);
+                }
+                flat
+            }
+        } else {
+            let mut flat = Vec::with_capacity(definitions.len());
+            for def in definitions {
+                flat.push(index.verify_pin(self, def)?);
+            }
+            flat
+        };
+
         let mut findings = Vec::new();
-        let mut seen_live_names: HashSet<String> = HashSet::with_capacity(definitions.len() * 2);
-        for definition in definitions {
-            let safe_name = redact_tool_name(&definition.name);
+        let mut seen_live_names: HashSet<String> = HashSet::with_capacity(definitions.len() * 3);
+        for (definition, pin_res) in definitions.iter().zip(verify_results) {
+            let safe_name = redact_tool_name_cow(&definition.name);
+            let legacy_name = redact_secrets_cow(&definition.name);
             seen_live_names.insert(definition.name.clone());
-            seen_live_names.insert(safe_name.clone());
-            match verify_pin(self, definition)? {
-                PinResult::Match { .. } => {}
+            let nfc = normalize_nfc(&definition.name);
+            if nfc.as_ref() != definition.name {
+                seen_live_names.insert(nfc.into_owned());
+            }
+            if safe_name.as_ref() != definition.name {
+                seen_live_names.insert(safe_name.as_ref().to_string());
+            }
+            match pin_res {
+                PinResult::Match { .. } => {
+                    if legacy_name.as_ref() != safe_name.as_ref()
+                        && index.contains_name(legacy_name.as_ref())
+                    {
+                        seen_live_names.insert(legacy_name.into_owned());
+                    }
+                }
                 PinResult::Drift { expected, actual } => {
                     findings.push(
                         Finding::new(
@@ -300,6 +633,7 @@ impl Manifest {
 mod tests {
     use super::*;
     use crate::audit::Location;
+    use crate::json::canonicalize;
     use crate::json::parse_strict;
 
     fn definition(name: &str, description: &str) -> ToolDefinition {

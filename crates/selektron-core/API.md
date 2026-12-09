@@ -192,6 +192,8 @@ impl JsonValue {
 
 pub fn parse_strict(input: &str) -> Result<JsonValue, CoreError>;
 pub fn parse_strict_bytes(input: &[u8]) -> Result<JsonValue, CoreError>;
+pub fn parse_strict_tape(input: &str) -> Result<JsonTape<'_>, CoreError>;
+pub fn parse_strict_tape_bytes(input: &[u8]) -> Result<JsonTape<'_>, CoreError>;
 // Total over arbitrary bytes: never panics. Rejects duplicate keys in the
 // same object, non-finite numbers, lone surrogates, unescaped control
 // characters, malformed syntax, trailing content, and nesting beyond
@@ -281,6 +283,7 @@ impl Policy {
     // Canonical form: lists sorted+deduplicated, Some(false) flags -> None,
     // path-prefix lists reduced to their minimal antichain (a prefix implied
     // by a shorter prefix is dropped; Some(vec![]) is preserved = deny-all).
+    pub fn effective_tool_rule(&self, tool_name: &str) -> Option<ToolRule>
     pub fn effective_reserved_keys(&self) -> Vec<String>;
     pub fn compose(&self, other: &Self) -> Self;
     // Lattice join (see §2.3.1). Result is normalized.
@@ -359,6 +362,8 @@ impl CompiledPolicy {
     pub fn new(policy: Policy) -> Result<Self, CoreError>; // validate + compile regexes
     pub fn policy(&self) -> &Policy;
     pub fn evaluate(&self, input: &EvaluationInput<'_>) -> Decision;
+    pub fn evaluate_indexed(&self, input: &EvaluationInput<'_>, manifest_index: Option<&ManifestIndex>) -> Decision;
+    pub fn evaluate_indexed_owned(&self, tool_name: &str, args: JsonValue, tool_definition: Option<&ToolDefinition>, manifest: Option<&Manifest>, manifest_index: Option<&ManifestIndex>) -> Decision;
     pub fn evaluate_json(
         &self,
         tool_name: &str,
@@ -931,3 +936,106 @@ pub fn redact_tool_name(raw_name: &str) -> String;
   `McpClient::list_tools` rejects missing/non-object `inputSchema` (`exit 3`);
   `audit` flags 0-tool vacuous runs with `RULE_INTAKE_ERROR` (`exit 1`) and
   redacts secret-bearing tool names in all 5 output artifacts.
+
+
+### 8.5 Release-ready API addendum (v0.1.0, v7–v15, 2026-12-09)
+
+- **MSRV & SemVer stability:** `rust-version = "1.88"` declared in workspace
+  and inherited by all three crates. `#[non_exhaustive]` added to `IpClass`,
+  `ParseIpError`, `JsonError`, `CoreError`, and `DenyKind` (`Decision` and
+  `PinResult` remain intentionally exhaustive).
+- **Zero-copy strict JSON tape (`selektron_core::json`, re-exported at root):**
+
+```rust
+pub enum TapeNode<'a> {
+    Null,
+    Bool(bool),
+    Number(f64),
+    BigInt(&'a str),
+    String(Cow<'a, str>),
+    Array { len: usize, end_idx: usize },
+    Object { len: usize, end_idx: usize },
+}
+
+pub struct JsonTape<'a> { /* opaque */ }
+
+impl<'a> JsonTape<'a> {
+    pub fn with_capacity(capacity: usize) -> Self;
+    pub fn parse_into(&mut self, input: &'a str) -> Result<(), CoreError>;
+    pub fn nodes(&self) -> &[TapeNode<'a>];
+    pub fn root(&self) -> Option<&TapeNode<'a>>;
+    pub fn is_object(&self) -> bool;
+    pub fn to_json_value(&self) -> JsonValue;
+    pub fn digest(&self) -> Result<String, CoreError>;
+}
+
+pub fn parse_strict_tape(input: &str) -> Result<JsonTape<'_>, CoreError>;
+pub fn parse_strict_tape_bytes(bytes: &[u8]) -> Result<JsonTape<'_>, CoreError>;
+```
+
+- **O(1) manifest indexing (`selektron_core::manifest`, re-exported at root):**
+
+```rust
+impl Manifest {
+    pub fn index(&self) -> ManifestIndex;
+}
+
+pub struct ManifestIndex { /* opaque, Send + Sync */ }
+
+impl ManifestIndex {
+    pub fn new(manifest: &Manifest) -> Self;
+    pub fn find<'a>(&self, manifest: &'a Manifest, name: &str) -> Option<&'a ToolPin>;
+    pub fn contains_name(&self, name: &str) -> bool;
+    pub fn verify_pin(&self, manifest: &Manifest, definition: &ToolDefinition) -> Result<PinResult, CoreError>;
+    pub fn verify_pin_with_digest(&self, manifest: &Manifest, tool_name: &str, actual: String) -> PinResult;
+}
+```
+
+- **Indexed, in-place owned, and zero-DOM tape policy evaluation (`selektron_core::policy`, re-exported at root):**
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TapeVerdict {
+    Allow {
+        digest: Option<String>,
+        has_reserved_keys: bool,
+    },
+    Deny {
+        reason: DenyReason,
+        stage: u8,
+        digest: Option<String>,
+    },
+}
+
+impl TapeVerdict {
+    pub fn is_allow(&self) -> bool;
+    pub fn digest(&self) -> Option<&str>;
+    pub fn has_reserved_keys(&self) -> bool;
+}
+
+impl CompiledPolicy {
+    pub fn evaluate_indexed(
+        &self,
+        input: &EvaluationInput<'_>,
+        manifest_index: Option<&ManifestIndex>,
+    ) -> Decision;
+
+    pub fn evaluate_indexed_owned(
+        &self,
+        tool_name: &str,
+        args: JsonValue,
+        tool_definition: Option<&ToolDefinition>,
+        manifest: Option<&Manifest>,
+        manifest_index: Option<&ManifestIndex>,
+    ) -> Decision;
+
+    pub fn evaluate_tape(
+        &self,
+        tool_name: &str,
+        tape: &JsonTape<'_>,
+        tool_definition: Option<&ToolDefinition>,
+        manifest: Option<&Manifest>,
+        manifest_index: Option<&ManifestIndex>,
+    ) -> TapeVerdict;
+}
+```

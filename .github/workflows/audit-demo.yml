@@ -64,7 +64,7 @@ jobs:
           fi
 
       - name: Intake (pin the mock server's tools)
-        uses: ./action.yml
+        uses: ./
         with:
           binary-path: target/release/selektron
           server-command: ./target/release/selektron-mock-server
@@ -75,7 +75,7 @@ jobs:
       - name: Audit the mock server
         id: audit
         continue-on-error: true
-        uses: ./action.yml
+        uses: ./
         with:
           binary-path: target/release/selektron
           server-command: ./target/release/selektron-mock-server

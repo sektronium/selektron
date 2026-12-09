@@ -56,6 +56,7 @@ jobs:
       - name: Fail if the release already exists (immutable releases)
         env:
           TAG: ${{ steps.tag.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if gh release view "${TAG}" >/dev/null 2>&1; then
@@ -68,11 +69,19 @@ jobs:
           toolchain: "1.100.1"
           targets: x86_64-unknown-linux-musl
 
+      - name: Install musl C toolchain (for ring)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
       - name: Build static musl binary
         # Two remaps: the workspace (else workspace file paths leak) and
         # the cargo registry (else dependency panic-location paths leak).
         run: |
           set -euo pipefail
+          export TARGET_CC="musl-gcc"
+          export TARGET_CFLAGS="-ffile-prefix-map=${{ github.workspace }}=selektron -ffile-prefix-map=${CARGO_HOME:-$HOME/.cargo}/registry=cargo-registry"
           export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=selektron --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=cargo-registry"
           cargo build --release --locked --target x86_64-unknown-linux-musl
 

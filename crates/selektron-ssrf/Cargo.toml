@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 publish = false
 description = "Deterministic IANA special-purpose IPv4/IPv6 classification (no_std, zero dependencies)"
 

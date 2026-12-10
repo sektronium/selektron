@@ -49,6 +49,22 @@ The workspace is intentionally small: three crates, `#![forbid(unsafe_code)]`, `
 
 ---
 
+## Scoreboard brief (`2026-12-10`)
+
+Measured on `Intel Core i5-1145G7` (WSL2 Linux `6.6`, Rust `1.100.0`, `0 unsafe`) against the published `v0.1.0` baseline — full methodology, hardware notes, and trade-offs in [`docs/SCOREBOARD.md`](docs/SCOREBOARD.md):
+
+| Dimension | Measured result | Reproducible via |
+| --- | --- | --- |
+| **Symbolic proof (`selektron-ssrf`)** | **3/3 harnesses VERIFIED** (`0/745` failed checks across all $2^{32}$ IPv4, $2^{128}$ IPv6, RFC 4291 mapped & RFC 6052 NAT64) | `cargo kani -p selektron-ssrf` |
+| **Memory / UB (`selektron-ssrf`)** | **16/16 tests passed** under Miri (`exit 0`, zero UB) | `cargo +nightly miri test -p selektron-ssrf` |
+| **Tests & property laws** | **246/246** workspace tests (32 suites) + **53,248** `proptest` cases (`0` failures) | `cargo test --workspace` |
+| **Policy engine (1 core / 8T)** | **`1.42M` calls/s** (`p50=804 ns`, `p99=1.43 µs`); **`1.15M` calls/s** zero-DOM wire→verdict (`p50=928 ns`); **`3.44M` calls/s** (8T) | `benches/run_perf_gates.sh` |
+| **Strict JSON parser (11 corpora)** | **4.5x–8.9x** faster than Python C `_json` on all 11 corpora; up to **5.15x** faster than `serde_json` (`str_escaped` honest trade-off: `0.74x` vs `serde_json`) | `benches/run_perf_gates.sh` |
+| **Memory & 60s soak** | **`12.62 MiB` flat peak RSS** from `T=100` to `T=2,000` tools; **3,939** `intake+audit` iterations in `60.00s` (`15.23 ms/iter`, `0` failures) | `benches/verify_local.sh` |
+| **Release provenance (`v0.1.0`)** | Static-PIE stripped musl binary (`4.7 MiB`, `0` local paths), **OIDC attested** (binary + 138-component CycloneDX 1.5 SBOM), `0` RustSec CVEs | `gh attestation verify` & `cargo deny check` |
+
+---
+
 ## Quickstart — CLI
 
 ### 1. Install the verified `v0.1.0` Linux binary
@@ -200,7 +216,7 @@ Optionally upload `selektron-out/results.sarif` to GitHub Code Scanning using a 
 
 - **Not a general firewall, SAST tool, or vulnerability scanner.** It operates strictly at the MCP protocol, tool-manifest, and argument boundary.
 - **Not a semantic intent judge.** It enforces deterministic, checkable constraints (pins, schemas, paths, regexes, numeric bounds, IP classes). It does not decide whether a permitted tool call is semantically wise or safe inside backend business logic.
-- **Not formally verified or certified (yet).** Mechanized proofs (Kani / Lean 4) and frozen SemVer `1.0` contracts are explicit milestones on [`ROADMAP.md`](ROADMAP.md), not claims about `v0.1.0`.
+- **Not certified (and Kani is scoped to `selektron-ssrf`).** `selektron-ssrf` IPv4/IPv6 classification has mechanized Kani/CBMC proofs (`3/3 VERIFIED`), while `selektron-core` parsing and policy evaluation rely on conformance suites, `proptest`, and `cargo-fuzz`. Full-kernel proofs and frozen SemVer `1.0` contracts remain on [`ROADMAP.md`](ROADMAP.md).
 - **Linux-first `v0.1.0` baseline.** Prebuilt binaries and CI target Linux `x86_64` today; multi-arch (`aarch64`, macOS, Windows) release artifacts are planned for `v0.2.x`.
 
 For the exact measured numbers and hard boundaries, read [`docs/SCOREBOARD.md`](docs/SCOREBOARD.md) and [`docs/LIMITS.md`](docs/LIMITS.md).

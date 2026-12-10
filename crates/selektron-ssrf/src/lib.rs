@@ -1255,3 +1255,98 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{classify, classify_v4, classify_v6, is_public, IpClass};
+    use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    /// Exhaustive symbolic proof over all 2^32 IPv4 addresses.
+    #[kani::proof]
+    fn prove_ipv4_totality_and_iana_boundaries() {
+        let bits: u32 = kani::any();
+        let ip = Ipv4Addr::from(bits);
+        let cls = classify_v4(&ip);
+        let addr = IpAddr::V4(ip);
+
+        assert_eq!(classify(&addr), cls);
+        assert_eq!(is_public(&addr), matches!(cls, IpClass::Public));
+
+        let oct = ip.octets();
+        let is_unspecified = oct[0] == 0;
+        let is_private_10 = oct[0] == 10;
+        let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
+        let is_loopback = oct[0] == 127;
+        let is_link_local = oct[0] == 169 && oct[1] == 254;
+        let is_metadata = oct == [169, 254, 169, 254];
+        let is_private_172 = oct[0] == 172 && (oct[1] & 0b1111_0000) == 16;
+        let is_private_192 = oct[0] == 192 && oct[1] == 168;
+        let is_multicast = (oct[0] & 0b1111_0000) == 224;
+        let is_reserved = (oct[0] & 0b1111_0000) == 240;
+
+        if is_metadata {
+            assert_eq!(cls, IpClass::Metadata);
+        }
+        if is_unspecified
+            || is_private_10
+            || is_cgnat
+            || is_loopback
+            || is_link_local
+            || is_private_172
+            || is_private_192
+            || is_multicast
+            || is_reserved
+        {
+            assert!(!is_public(&addr));
+        }
+    }
+
+    /// Exhaustive symbolic proof over all 2^128 IPv6 addresses.
+    #[kani::proof]
+    fn prove_ipv6_totality_and_iana_boundaries() {
+        let bits: u128 = kani::any();
+        let ip = Ipv6Addr::from(bits);
+        let cls = classify_v6(&ip);
+        let addr = IpAddr::V6(ip);
+
+        assert_eq!(classify(&addr), cls);
+        assert_eq!(is_public(&addr), matches!(cls, IpClass::Public));
+
+        let seg = ip.segments();
+        let is_unspec = bits == 0;
+        let is_loopback = bits == 1;
+        let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+        let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+        let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
+        let is_multicast = (seg[0] & 0xff00) == 0xff00;
+        let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+
+        if is_unspec
+            || is_loopback
+            || is_ula
+            || is_link_local
+            || is_site_local
+            || is_multicast
+            || is_doc
+        {
+            assert!(!is_public(&addr));
+        }
+    }
+
+    /// Exhaustive symbolic proof over all 2^32 IPv4 addresses wrapped in
+    /// RFC 4291 IPv4-mapped (::ffff:0:0/96) and RFC 6052 NAT64 (64:ff9b::/96).
+    #[kani::proof]
+    fn prove_embedded_ipv4_non_bypass_in_ipv6() {
+        let v4_bits: u32 = kani::any();
+        let v4 = Ipv4Addr::from(v4_bits);
+        let v4_pub = is_public(&IpAddr::V4(v4));
+
+        let mapped_bits: u128 = (0xffffu128 << 32) | (v4_bits as u128);
+        let mapped = Ipv6Addr::from(mapped_bits);
+        assert_eq!(is_public(&IpAddr::V6(mapped)), v4_pub);
+
+        let nat64_bits: u128 = (0x0064_ff9bu128 << 96) | (v4_bits as u128);
+        let nat64 = Ipv6Addr::from(nat64_bits);
+        assert_eq!(is_public(&IpAddr::V6(nat64)), v4_pub);
+    }
+}

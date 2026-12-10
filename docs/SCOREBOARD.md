@@ -325,3 +325,29 @@ duplicate keys) and Python stdlib `json.loads` (C `_json`):
 Security rejection microbenchmark (`JSON_SEC_REJECT`): 50-key duplicate object
 rejected in **2.4 us** (`serde_json::Value` silently accepts it); depth-65
 nesting rejected in **0.78–0.89 us**.
+
+---
+
+## 8. Published `v0.1.0` Verification & Benchmark Snapshot (2026-12-10)
+
+Independent re-verification run on `2026-12-10` against commit `86b78fd` and the
+published `v0.1.0` static musl release artifact (`Intel Core i5-1145G7 @ 2.60GHz`,
+4C/8T, WSL2 Linux `6.6.87`, Rust `1.100.0`).
+
+| Layer | Evidence & Command | Measured Result |
+| --- | --- | --- |
+| **Symbolic Model Checking (`Kani 0.68.0` / `CBMC 6.11.0`)** | `cargo kani -p selektron-ssrf` (3 harnesses: all $2^{32}$ IPv4, all $2^{128}$ IPv6, all $2^{32}$ RFC 4291 IPv4-mapped & RFC 6052 NAT64) | **3/3 VERIFIED** (`0` of `745` checks failed; `74.7s` total) |
+| **Memory / UB (`Miri`)** | `cargo +nightly miri test -p selektron-ssrf` | **16/16 passed** (`exit 0`, zero UB) |
+| **Unit, Conformance & Property Tests** | `cargo test --workspace` + `PROPTEST_CASES=4096 cargo test -p selektron-core --test properties` | **246/246 tests** (32 suites) + **53,248 proptest cases** (`0` failures) |
+| **Policy Engine (1 core, `0 unsafe`)** | `perf_gates` (`G6/G7`, `V15-TAPE`, `T=500 -> 3000`, `V9-MT` 8 threads) | **`1.42M` calls/s** (`p50=804 ns`, `p99=1,431 ns`); **`1.15M` calls/s** zero-DOM wire→verdict (`p50=928 ns`); **`+16 ns`** from `T=500` to `T=3,000`; **`3.44M` calls/s** (8T) |
+| **Strict JSON vs `serde_json` & Python C `_json`** | 11 diversified corpora (`perf_json_vs_stdlib` + Python `json.loads`) | **4.5x–8.9x** faster than Python C `_json` across all 11 corpora (`mcp_tools_500`: `510.5` vs `106.9 MB/s`; `str_plain_100k`: `12.49` vs `1.40 GB/s`); up to **5.15x** faster than `serde_json` (`str_escaped` trade-off: `0.74x` vs `serde_json`, `1.76x` vs Python); rejects 50-key duplicates in `3.6 µs` |
+| **Scaling & Peak Memory (RSS)** | `selektron audit` across `T=100, 500, 1000, 2000` + `volatile` (100% cache miss) | **`12.62 MiB` (`12,928 KiB`) flat RSS** across all scales (`T=2000` wall `3.80s`) |
+| **Continuous Soak (60s)** | Continuous `intake + audit` loop with re-pinning & `sync_data()` durability | **3,939 iterations** in `60.00s` (`15.23 ms/iter`), **0 failures** |
+| **Supply-Chain & Provenance (`v0.1.0`)** | `gh attestation verify` (binary + SBOM), `sha256sum -c`, `file`/`ldd`/`strings`, `cargo deny check` | Static-PIE stripped musl binary (`4.7 MiB`, `0` local paths), **OIDC verified** (`exit 0` on binary & 138-component CycloneDX 1.5 SBOM), `0` RustSec advisories |
+
+*Explicit scope note:* Kani symbolic verification covers the `#![no_std]` IPv4/IPv6
+classification kernel in `selektron-ssrf` only — not `selektron-core` parsing or
+policy evaluation, which remain verified via conformance suites, `proptest`, and
+`cargo-fuzz`. Under WSL2 virtualized disk load (`load1=2.85`), isolated `G4` CLI
+`audit` `p95` measured `24.8 ms` due to durable `sync_data()` flushes (steady-state
+soak averaged `15.23 ms/iter` for `intake + audit` combined).

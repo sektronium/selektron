@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish = false
 description = "selektron command-line interface: intake, audit, ssrf, hygiene over stdio, Streamable HTTP and Legacy HTTP+SSE MCP transports"
 
@@ -24,8 +26,8 @@ path = "src/main.rs"
 # Mock stdio MCP server for the offline E2E harness and the audit demo.
 # It is a test/demo fixture binary, not part of the shipped CLI surface:
 # it only speaks MCP on stdio and exists so `cargo build --release`
-# produces target/release/selektron-mock-server, which
-# .github/workflows/audit-demo.yml requires.
+# produces target/release/selektron-mock-server for local demos
+# (see demo/README.md) and offline E2E tests.
 [[bin]]
 name = "selektron-mock-server"
 path = "src/bin/mock_stdio_server.rs"

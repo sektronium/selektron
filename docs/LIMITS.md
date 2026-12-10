@@ -5,9 +5,9 @@ assume otherwise. Companion to [`SCOREBOARD.md`](SCOREBOARD.md), which
 carries the measured numbers. If this document and the README disagree,
 this document wins.
 
-Sources: north-star document §9.2, `CONTRACT.md`, and the measured
-benchmark (`benches/vs_python.sh`, results in
-`benches/results/vs_python_2026-12-07.json`).
+Sources: architectural specification, workspace regression suites, and the
+measured benchmark (`benches/vs_python.sh`, latest results in
+`benches/results/vs_python_2026-12-08.json`).
 
 ## Hard limits (by construction)
 
@@ -17,7 +17,7 @@ benchmark (`benches/vs_python.sh`, results in
   in-flight call, and no concurrent probing.
 - **No formal verification, no certification.** Nothing here is proven,
   audited by a third party, or certified (no ISO 27001, SOC 2, SLSA level
-  claim beyond the build attestations M4 produces). The guarantees are
+  claim beyond the CI build-provenance attestations in `release.yml`). The guarantees are
   tests + proptests + measured runs, nothing more.
 - **Numbers are `f64` throughout** (JCS/ECMAScript semantics, A-32).
   Integral values with |n| < 2^53 round-trip exactly and deserialize into
@@ -158,7 +158,7 @@ Each is a finding for the next milestone, not a silent behavior.
    `sanitized_args` and would be forwarded. (selektron strips any
    `_selektron_*` key at any depth.)
 
-## Scope boundaries (north-star §9.2)
+## Scope boundaries
 
 - The instrument is a deterministic auditor + pin verifier + argument
   policy + SSRF classifier for MCP servers. It is not a network firewall,

@@ -1,47 +1,40 @@
-# Branch ruleset notes — `main`
+# Branch ruleset & repository security notes — `main`
 
-These settings live in GitHub, not in a file. **No file in this
-repository can enforce them.** Apply them at repository creation (or as
-soon as the repository exists) under `Settings → Rules → Rulesets` for
-the `main` branch, and verify them before the first push.
+These settings live in GitHub (`Settings -> Rules -> Rulesets`), not in a
+tracked file. This document records the active configuration applied to
+`sektronium/selektron` as of `2026-12-10` (`v0.1.0`).
 
-## Required ruleset for `main`
+## Active ruleset (`protect-main`)
 
-- **Pull request required.** No direct pushes to `main`. Every change
-  lands through a PR with at least one approving review.
-- **Required status checks green:** the `ci.yml` jobs — `fmt`, `clippy`,
-  `test`, `proptest`, `conformance`, `msrv`, `hygiene`, and
-  `dependency-review` (on PRs), plus advisory `cross-platform` checks on
-  macOS and Windows. A PR must not merge with any required check failing.
-  - `ci.yml` intentionally omits `paths-ignore` (A-26 / C-02 resolution),
-    so docs-only PRs still report required status checks instead of stalling
-    in "Expected" state — never weaken or exempt the ruleset.
-- **No force pushes.** Block force pushes on `main`.
-- **No deletions.** Block branch deletion for `main`.
-- **No bypass.** Rules apply to administrators as well (no bypass list),
-  unless the repository owner deliberately records an exception.
+- **Target:** default branch (`main`).
+- **Required status checks (strict, must be up to date):** the 7 Linux jobs in
+  [`.github/workflows/ci.yml`](workflows/ci.yml):
+  `fmt`, `clippy`, `test`, `proptest`, `conformance`, `msrv`, and `hygiene`.
+- **No `paths-ignore`:** `ci.yml` runs on every push and pull request to `main`
+  so documentation-only PRs still report required status checks rather than
+  stalling in `Expected` state.
+- **No force pushes** (`non_fast_forward` rule active).
+- **No branch deletion** (`deletion` rule active).
+- **Maintainer bypass:** Repository Admin role (`actor_id: 5`) has bypass
+  enabled during the single-maintainer `v0.1.0` preview phase; pull-request
+  review requirements and removal of admin bypass will be tightened as external
+  contributors join.
 
-## Must be enabled before the first push
+## Repository security features
 
-- **Secret Scanning** and **Push Protection** (`Settings → Code security
-  and analysis`). Push Protection blocks credentials at push time;
-  `selektron hygiene` in CI is a second layer, not a substitute.
-- **Private Vulnerability Reporting** (Security Advisories), so
-  `SECURITY.md` points at a working private channel.
-- **Dependency review on PRs** — enforced by the `dependency-review` job
-  in `ci.yml` (`actions/dependency-review-action`, SHA-pinned).
-- **Immutable releases** (`Settings → Releases`, when available), so a
-  published tag and its assets cannot be silently modified. `release.yml`
-  also fails closed if a release for the tag already exists.
+- **Secret Scanning & Push Protection:** active to block accidental credential
+  commits before push; `selektron hygiene` in CI acts as a second defense layer.
+- **Private Vulnerability Reporting (Security Advisories):** enabled as the
+  private intake channel referenced in [`SECURITY.md`](../SECURITY.md).
+- **Release immutability:** `.github/workflows/release.yml` fails closed if a
+  release for the target tag already exists and emits `SHA256SUMS.txt`,
+  CycloneDX 1.5 SBOM, and GitHub Artifact Attestations (OIDC).
 
-## Dependabot
+## Intentionally deferred in `v0.1.0`
 
-`dependabot.yml` is configured for `cargo` and `github-actions`, weekly,
-max 5 open PRs each, targeting `main`. Dependabot PRs go through the
-same CI and ruleset as any other PR.
-
-## What this file does not do
-
-This file documents intent only. If the ruleset is not applied in
-GitHub settings, nothing here protects `main`. Treat "ruleset applied
-and verified" as a checklist item in the v0.1.0 release process.
+- **Cross-platform macOS/Windows CI runners:** deferred to `v0.2.x` to keep
+  `v0.1.0` CI fast and deterministic on Linux `x86_64`.
+- **Automated Dependabot PRs & `dependency-review`:** intentionally omitted in
+  `v0.1.0` to avoid automated PR noise and breaking major-version churn while
+  stabilizing the preview release; dependency updates are audited manually via
+  `Cargo.lock` and `deny.toml`.

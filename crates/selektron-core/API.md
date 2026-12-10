@@ -1,11 +1,10 @@
-# selektron-core API (v0.1.0, milestone M1)
+# selektron-core & selektron-ssrf Public API Reference (`v0.1.0`)
 
-This document is the contract for the M2 CLI agent. It describes the exact
-public API of `selektron-ssrf` and `selektron-core` as built in M1, the
-policy/manifest JSON schemas (v1), the SARIF output shape, and the deliberate
-interpretations made where the north-star document was ambiguous. All
-signatures below are verbatim from the source; if this document and the code
-disagree, the code wins and the discrepancy is a bug — report it.
+This document describes the public Rust API of `selektron-ssrf` and
+`selektron-core` (`v0.1.0`), the policy/manifest JSON schemas (`v1`), and the
+SARIF 2.1.0 output shape for Rust integrators embedding the engine directly.
+All signatures below track the source code; if this document and the code ever
+disagree, the code wins and the discrepancy is a bug — please report it.
 
 Conventions: evaluation is **total and fail-closed** — `evaluate` /
 `evaluate_json` never panic and never return `Err`; every failure mode is a

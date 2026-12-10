@@ -7,14 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-v0.1.0 is the initial release and is in preparation. There are no earlier
-versions and no prior history to record.
+### Changed
 
-## [0.1.0] — pending initial release
+- Removed `.github/dependabot.yml` and `.github/workflows/audit-demo.yml` after
+  tagging `v0.1.0` so the repository maintains a zero-alert, zero-bot-noise
+  baseline (the offline mock demo remains runnable locally via `demo/README.md`).
+- Synchronized public documentation (`README.md`, `ROADMAP.md`, `SECURITY.md`,
+  `CONTRIBUTING.md`, `docs/*.md`, `.github/ruleset-notes.md`), repository
+  metadata, and `Cargo.toml` package links to match the published `v0.1.0`
+  release and Linux-only CI baseline.
 
-Planned first release of selektron (not yet tagged/published): a single static Rust binary for
-deterministic MCP audit, policy containment, and SSRF protection. No
-async runtime, no Python in the GitHub Action, no proprietary taxonomy.
+## [0.1.0] - 2026-12-10
+
+Initial public preview release of `selektron`: a single static Rust binary
+(`x86_64-unknown-linux-musl`) for deterministic MCP audit, policy containment,
+and SSRF protection. No async runtime, no Python in the GitHub Action, no
+proprietary taxonomy.
 
 ### Added
 
@@ -119,7 +127,7 @@ async runtime, no Python in the GitHub Action, no proprietary taxonomy.
   differential parity oracle), standalone 7-target `fuzz/` harness (`cargo-fuzz`),
   `deny.toml`, deterministic stdlib-only CycloneDX 1.5 SBOM generator
   (`scripts/generate_sbom.py`), and expanded CI/Release workflows (conformance,
-  MSRV 1.88, cross-platform macOS/Windows, and attested SBOM release asset).
+  MSRV 1.88, Linux CI gates, static musl build via `musl-tools` + `TARGET_CC=musl-gcc`, and attested SBOM release asset).
 - v14 fortress DNS-pinning, durability & zero-alloc hygiene (zero `unsafe`,
   zero new deps): eliminated HTTP DNS-rebinding TOCTOU via `PinnedResolver` on
   all `ureq::AgentBuilder` instances (`HttpTransport`, `close_agent`, and

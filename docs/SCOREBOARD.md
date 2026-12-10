@@ -16,7 +16,7 @@ Machine-readable results:
 
 ## Parity gate: 59/62 raw — 61/62 contract-endorsed (59/59 comparable = 100%)
 
-Per Documento Norteador v0.1.1 §7 (D-1 / D-2), `fec0::/10` is classified
+Per the v0.1.0 specification, `fec0::/10` is classified
 `Reserved` (non-public), bringing raw parity from 58/62 to **59/62** (SSRF
 **47/49**). Under the v0.1.1 parity criterion — which excludes API-shape
 differences (`duplicate-key` JSON, unrepresentable in sektron's parsed-dict
@@ -232,7 +232,7 @@ installs in the benchmark).
 | Human-gate approval flow | **Outside** | sektron has one (`approval_verifier`); selektron v0.1.0 has none |
 | Formal verification / certification | **Outside** | None claimed, none performed |
 
-## 6. Promotion criteria (north-star §7)
+## 6. Promotion criteria
 
 1. **100% comparable parity on stdio + real HTTP/SSE validation: PARTIAL.**
    stdio parity is **59/62 raw / 61/62 endorsed (59/59 comparable = 100%)**. HTTP/SSE

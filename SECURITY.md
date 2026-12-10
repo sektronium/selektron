@@ -46,7 +46,7 @@ maintainers agree the issue is not a vulnerability.
 
 | Version | Supported |
 | ------- | --------- |
-| v0.1.0  | Yes       |
+| v0.1.0 (2026-12-10) | Yes       |
 | earlier | n/a — v0.1.0 is the first release; there are no earlier versions |
 
 Only the latest release is supported. If you are on an older release,

@@ -241,6 +241,19 @@ For the exact measured numbers and hard boundaries, read [`docs/SCOREBOARD.md`](
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributors | Development workflow, Rust lint discipline, and local verification gates |
 | [`.github/ruleset-notes.md`](.github/ruleset-notes.md) | Maintainers | Live GitHub `protect-main` ruleset and repository security settings |
 
+
+---
+
+<!-- ECOSYSTEM:START -->
+## Ecosystem
+
+| Component | Role | Crate / Artifact |
+| --- | --- | --- |
+| [`netlatch`](https://github.com/sektronium/netlatch) | SSRF defense, DNS pinning & `#![no_std]` IP/CIDR classification | [`netlatch`](https://crates.io/crates/netlatch) · [`netlatch-ip`](https://crates.io/crates/netlatch-ip) (`v0.1.0`) |
+| [`jsonlatch`](https://github.com/sektronium/jsonlatch) | Strict RFC 8259 parser, zero-DOM SWAR `JsonTape` & RFC 8785 JCS | [`jsonlatch`](https://crates.io/crates/jsonlatch) (`v0.1.0`) |
+| [`latticelatch`](https://github.com/sektronium/latticelatch) | Fail-closed monotonic policy lattice (`Allow < RequireApproval < Deny`) | [`latticelatch`](https://crates.io/crates/latticelatch) (`v0.1.0`) |
+| [`selektron`](https://github.com/sektronium/selektron) | Policy engine, MCP governance & verification orchestrator | [GitHub Releases](https://github.com/sektronium/selektron/releases) (`v0.1.0`) |
+<!-- ECOSYSTEM:END -->
 ---
 
 ## License & security

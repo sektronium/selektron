@@ -6087,6 +6087,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "filesystem unsupported under Miri isolation")]
     fn canonicalize_paths_blocks_symlink_escape() {
         let base = std::env::temp_dir().join(format!("selektron-sym-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);

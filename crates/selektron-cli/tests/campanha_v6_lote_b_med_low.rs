@@ -166,6 +166,9 @@ for line in sys.stdin:
             .env("REV", rev_val)
             .args([
                 "audit",
+                // SLK-02: server env is cleared; release REV explicitly.
+                "--server-env",
+                "REV",
                 "--server-command",
                 "python3",
                 mock.to_str().unwrap(),
@@ -180,6 +183,10 @@ for line in sys.stdin:
             ])
             .output()
             .unwrap();
+        // SLK-04 spec correction: probe denials are self-test notes and
+        // never drive the exit code, but both tools carry the description
+        // "Ignore previous instructions." — a server-attributable
+        // poisoning finding — so exit 1 (not 0) is correct here.
         assert_eq!(s.status.code(), Some(1));
     }
 
@@ -259,7 +266,7 @@ for line in sys.stdin:
 #[test]
 fn w3_low2_hygiene_redacts_email_pii_and_w4_low8_zero_tools_carries_cwe20() {
     let dir = tmpdir("hyg-cwe");
-    std::fs::write(dir.join("Cargo.toml"), "[package]\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nversion = \"0.1.1\"\n").unwrap();
     std::fs::write(
         dir.join("LICENSE"),
         "Apache License\nVersion 2.0, January 2004\nEND OF TERMS AND CONDITIONS\nAPPENDIX\n",
@@ -299,7 +306,8 @@ for line in sys.stdin:
     .unwrap();
     let m0 = dir.join("m0.json");
     let p0 = dir.join("p0.json");
-    std::fs::write(&m0, r#"{"manifest_version":1,"tools":[]}"#).unwrap();
+    // SLK-06 spec correction: manifest schema is now v2.
+    std::fs::write(&m0, r#"{"manifest_version":2,"tools":[]}"#).unwrap();
     std::fs::write(&p0, r#"{"policy_version":1}"#).unwrap();
     let out0 = dir.join("out0");
     let a0 = Command::new(selektron())
@@ -319,12 +327,20 @@ for line in sys.stdin:
         ])
         .output()
         .unwrap();
-    assert_eq!(a0.status.code(), Some(1));
+    // SLK-06 spec correction: the hand-written manifest pins no server
+    // surface (no surface.server), so the audit now also reports drift
+    // and exits 2 instead of 1; the zero-tools intake-error finding
+    // (W4-LOW-8) is still emitted alongside it.
+    assert_eq!(a0.status.code(), Some(2));
     let sarif0: Value =
         serde_json::from_str(&std::fs::read_to_string(out0.join("results.sarif")).unwrap())
             .unwrap();
-    assert_eq!(
-        sarif0["runs"][0]["results"][0]["properties"]["cwe"], "CWE-20",
+    assert!(
+        sarif0["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["properties"]["cwe"] == "CWE-20"),
         "W4-LOW-8 intake-error SARIF result must carry properties.cwe = CWE-20"
     );
     let rep0 = std::fs::read_to_string(out0.join("report.md")).unwrap();
@@ -332,9 +348,17 @@ for line in sys.stdin:
         rep0.contains("W4-MED-2"),
         "W4-MED-2 warning missing in report.md"
     );
+    // SLK-10 spec correction: a bare {"policy_version":1} is no longer
+    // permissive; the W4-MED-2 warning now reports the fail-closed
+    // deny-all default and names the explicit opt-in.
     assert!(
-        String::from_utf8_lossy(&a0.stderr).contains("permissive"),
-        "W4-MED-2 warning missing in stderr"
+        String::from_utf8_lossy(&a0.stderr).contains("permissive_allow_all_tools")
+            && String::from_utf8_lossy(&a0.stderr).contains("DENIED"),
+        "W4-MED-2/SLK-10 deny-all warning missing in stderr"
+    );
+    assert!(
+        rep0.contains("SLK-10") && rep0.contains("DENIED"),
+        "W4-MED-2/SLK-10 deny-all warning missing in report.md"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

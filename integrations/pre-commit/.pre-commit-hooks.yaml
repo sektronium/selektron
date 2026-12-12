@@ -1,0 +1,44 @@
+# selektron pre-commit hooks — STAGING COPY.
+# pre-commit reads .pre-commit-hooks.yaml from the ROOT of the hook repo;
+# publishing means moving this file to the selektron repo root (declared
+# step, not done here).
+#
+# language: system = the `selektron` binary must already be on PATH
+# (release download verified by SHA256SUMS, or `cargo build --release`).
+# language: rust is NOT used: pre-commit would `cargo install --bins`
+# from the repo root, but the root Cargo.toml is a virtual workspace and
+# crates/selektron-cli has publish=false — that install path is a
+# declared gap until there is a publishable crate / root package shim.
+#
+# selektron-hygiene is repo-shape-specific (Cargo workspace version
+# coherence, Apache-2.0 LICENSE, SHA-pinned workflow actions, no local
+# paths/PII/secrets): ideal in the selektron repo itself and similar
+# Rust/Apache repos; other repos will get structural findings by design.
+- id: selektron-hygiene
+  name: selektron hygiene
+  description: >-
+    Version coherence, no local paths/PII/secrets, SHA-pinned workflow
+    actions, full Apache-2.0 LICENSE. Exit 0 clean, 1 findings, 4 error.
+  entry: selektron hygiene --root .
+  language: system
+  pass_filenames: false
+  always_run: true
+  stages: [pre-commit]
+
+# Audit hook: dry-run is explicit (--dry-run = the v0.1.1 default, zero
+# probe calls sent). The consumer MUST supply transport + policy +
+# manifest via `args:` in .pre-commit-config.yaml (see the example);
+# without them the CLI exits 4 (config) and the hook fails closed.
+# Default stage is pre-push/manual: spawning/connecting to an MCP server
+# on every commit is heavier than a lint.
+- id: selektron-audit
+  name: selektron audit (dry-run)
+  description: >-
+    Deterministic MCP audit under policy, dry-run (no probe calls sent).
+    Consumer supplies --server-command/--server-url, --policy,
+    --manifest and --out via args. Exit 0/1/2/3/4 as the CLI.
+  entry: selektron audit --dry-run
+  language: system
+  pass_filenames: false
+  always_run: true
+  stages: [pre-push, manual]

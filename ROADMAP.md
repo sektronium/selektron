@@ -7,13 +7,18 @@ independently met.
 
 ## Current state — `v0.1.0` (Production-Hardened Preview, published `2026-12-10`)
 
-Published on GitHub with a static `x86_64-unknown-linux-musl` binary,
-CycloneDX 1.5 SBOM, `SHA256SUMS.txt`, and OIDC build-provenance attestations:
+Published on GitHub (tag commit `40494e9`) with a static
+`x86_64-unknown-linux-musl` binary, CycloneDX 1.5 SBOM, `SHA256SUMS.txt`, and
+OIDC build-provenance attestations. This sandbox tree diverges from that
+release with unpublished local corrections (passive audit, server isolation,
+manifest v2, MCP `2025-11-25`; `2026-07-28` not supported, open) — not
+committed, pushed, or published, and not proven on a GitHub runner:
 
-- **Zero `unsafe` & `#![no_std]` core:** `#![forbid(unsafe_code)]` across all
-  3 workspace crates (`selektron-ssrf`, `selektron-core`, `selektron-cli`),
-  zero production `unwrap`/`expect`/`panic!`, and zero external dependencies in
-  `selektron-ssrf`.
+- **Zero `unsafe`; `#![no_std]` in 1/3 crates:** `#![forbid(unsafe_code)]`
+  across all 3 workspace crates, zero production `unwrap`/`expect`/`panic!`;
+  only `selektron-ssrf` is `#![no_std]` (a re-export of `netlatch-ip`, the
+  single source for the classifier; `selektron-core` depends on `jsonlatch`).
+  `selektron-core` and `selektron-cli` use `std`.
 - **MSRV & SemVer groundwork:** `rust-version = "1.88"` declared in workspace
   manifests and verified in CI (`msrv`); `#[non_exhaustive]` applied to public
   error and classification enums (`IpClass`, `ParseIpError`, `JsonError`,

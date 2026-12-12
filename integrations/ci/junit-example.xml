@@ -1,0 +1,12 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuite name="selektron" tests="3" failures="3" errors="0" skipped="0">
+  <testcase classname="selektron/tool-drift" name="tool 'read_file' definition drifted from pin">
+    <failure message="tool 'read_file' definition drifted from pin" type="error">selektron/tool-drift manifest.json:1 tool 'read_file' definition drifted from pin</failure>
+  </testcase>
+  <testcase classname="selektron/ssrf-blocked-ip" name="probe URL resolves to 169.254.169.254 (non-public)">
+    <failure message="probe URL resolves to 169.254.169.254 (non-public)" type="warning">selektron/ssrf-blocked-ip policy.json:3 probe URL resolves to 169.254.169.254 (non-public)</failure>
+  </testcase>
+  <testcase classname="selektron/exit-code" name="selektron exited 2">
+    <failure message="selektron exit code 2 (1=findings, 2=drift, 3=transport, 4=config)" type="exit-code">exit 2</failure>
+  </testcase>
+</testsuite>

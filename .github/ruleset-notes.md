@@ -16,9 +16,17 @@ tracked file. This document records the active configuration applied to
 - **No force pushes** (`non_fast_forward` rule active).
 - **No branch deletion** (`deletion` rule active).
 - **Maintainer bypass:** Repository Admin role (`actor_id: 5`) has bypass
-  enabled during the single-maintainer `v0.1.0` preview phase; pull-request
-  review requirements and removal of admin bypass will be tightened as external
-  contributors join.
+  enabled during the single-maintainer `v0.1.0` preview phase.
+  **Removal deadline/condition (SLK-14):** the bypass is removed at the
+  earlier of (a) the first external contributor's first merged pull
+  request, or (b) the `v0.2.0` release tag, or (c) 2027-03-31 —
+  whichever comes first. At that point pull-request review (≥1 approval,
+  no self-approval counting) becomes required for `main`, and this note
+  is updated in the same change that removes the bypass in
+  `Settings -> Rules -> Rulesets`. If none of the conditions has fired
+  by 2027-03-31, the bypass is removed anyway or this note must record
+  a new dated justification — silent indefinite extension is not an
+  option.
 
 ## Repository security features
 
@@ -34,7 +42,9 @@ tracked file. This document records the active configuration applied to
 
 - **Cross-platform macOS/Windows CI runners:** deferred to `v0.2.x` to keep
   `v0.1.0` CI fast and deterministic on Linux `x86_64`.
-- **Automated Dependabot PRs & `dependency-review`:** intentionally omitted in
-  `v0.1.0` to avoid automated PR noise and breaking major-version churn while
-  stabilizing the preview release; dependency updates are audited manually via
-  `Cargo.lock` and `deny.toml`.
+- **Automated Dependabot PRs:** reactivated (SLK-14) in
+  [`.github/dependabot.yml`](dependabot.yml) — weekly, grouped
+  minor/patch, for both `cargo` and `github-actions`. The `v0.1.0`
+  omission let a yanked `serde` sit undetected until `cargo-deny` was
+  run by hand. `dependency-review` remains deferred to `v0.2.x`;
+  until then `cargo-deny` in CI is the dependency gate.

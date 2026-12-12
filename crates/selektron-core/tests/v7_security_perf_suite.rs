@@ -36,6 +36,7 @@ fn v7_zero_clone_streaming_tool_digest_and_digest_json_match_canonical_bytes() {
             name: "tool_\"esc\"\nname".to_string(),
             description: "desc\twith\\slash\u{0007}ctrl".to_string(),
             input_schema: schema.clone(),
+            extra_fields: selektron_core::JsonValue::Object(Vec::new()),
         };
         let obj = JsonValue::Object(vec![
             ("name".to_string(), JsonValue::String(def.name.clone())),
@@ -157,6 +158,7 @@ fn v7_evaluate_indexed_matches_evaluate_on_large_manifest_t1000() {
             name: format!("tool_{i:04}"),
             description: "desc".to_string(),
             input_schema: schema.clone(),
+            extra_fields: selektron_core::JsonValue::Object(Vec::new()),
         };
         let d = tool_digest(&def).unwrap();
         pins.push(pin_from_definition(&def, &d));
@@ -167,6 +169,7 @@ fn v7_evaluate_indexed_matches_evaluate_on_large_manifest_t1000() {
     let manifest = Manifest {
         manifest_version: MANIFEST_VERSION,
         tools: pins,
+        surface: Default::default(),
     };
     let idx = manifest.index();
     let e =
@@ -260,7 +263,9 @@ fn v7_local_adversarial_ssrf_torture_zero_bypasses() {
         "https://1.1.1.1:443/dns",
         "http://[2606:4700:4700::1111]/",
         "https://example.com/ok",
-        "http://0xx/",
+        // Correção de spec SLK-08: host single-label (`0xx`) agora nega
+        // por desenho (search-domain); controle público usa forma com ponto.
+        "http://0xx.example.com/",
     ] {
         let args = JsonValue::Object(vec![(
             "url".to_string(),

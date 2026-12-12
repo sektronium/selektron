@@ -138,6 +138,7 @@ fn v11_deep_programmatic_ast_and_stage1_zero_dom_fast_reject() {
         name: "deep_tool".to_string(),
         description: "desc".to_string(),
         input_schema: deep,
+        extra_fields: selektron_core::JsonValue::Object(Vec::new()),
     };
     assert!(tool_digest(&def).is_err());
     let pin = pin_from_definition(&def, &"0".repeat(64));

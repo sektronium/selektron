@@ -1,4 +1,18 @@
-# selektron v0.1.0 — honest scoreboard
+# selektron v0.1.1 (unpublished candidate) — honest scoreboard
+
+> **Provenance & Measured `v0.1.1` Candidate Summary (2026-12-12).**
+> Sections 1-8 below preserve the historical `v0.1.0` baseline (`40494e9`,
+> 2026-12-08/10) for transparency. The consolidated `v0.1.1` candidate in this
+> tree was verified locally with `rustc`/`cargo` (zero `unsafe` blocks, zero
+> Clippy warnings under `-D warnings`, `cargo fmt --check` exit `0`):
+> - **`selektron` workspace (3 crates):** `341/341` tests passed (`0` failed)
+> - **Sibling single-source crates:** `netlatch` `29/29`, `jsonlatch` `22/22`, `latticelatch` `7/7`
+> - **Experimental crate (outside workspace):** `experimental/selektron-extmcp` `27/27`
+> - **Structural poisoning corpus (`poisoning_corpus`):** `29/30` TP, `0/30` FP; euphemistic holdout `0/10` TP, `0/10` FP (declared lexical ceiling)
+> - **Offline Action ref/attestation smoke (`scripts/smoke-action-ref.sh`):** `20/20` cases passed (live GitHub runner still pending)
+> - **Repository hygiene (`selektron hygiene --root .`):** exit `0` (`0` findings)
+> - **Release binary (`target/release/selektron`, LTO fat):** `5530792` bytes, SHA-256 `35db00434664b66d1f69c9f20fa4e617eaa2a4802eeed98a4cef9cf59513a177`
+> - **Historical `v0.1.0` vs-Python benchmark tables below:** kept verbatim as baseline; re-running `benches/vs_python.sh` against `v0.1.1` is a pre-tag step.
 
 Measured, not claimed. Every number below comes from a run of
 `benches/vs_python.sh` (reproduce it yourself: `RUNS=5 bash benches/vs_python.sh`).
@@ -31,17 +45,22 @@ verdicts + 2 drift scenarios + 49 single-IP SSRF rows = 62.
 
 | Scenario | selektron | sektron equivalent |
 |---|---|---|
-| Fixed mock, strict policy | exit **1** (findings, no drift) | drift: not detected (`ALLOWED`); 5/9 twin probes denied (see below) |
-| Vulnerable mock (rug pull on 2nd `read_file` call) | exit **2** (drift) | drift: detected, `TOOL_SHADOWING_DETECTED`, `modified=['read_file']` |
+| Fixed mock, strict policy (passive default) | exit **0** (0 server findings, 11 policy self-test notes, 0 calls sent) | drift: not detected (`ALLOWED`); 5/9 twin probes denied (see below) |
+| Vulnerable mock, passive default | exit **0** (call-triggered rug pull not triggered; documented passive limit) | drift: detected, `TOOL_SHADOWING_DETECTED`, `modified=['read_file']` |
+| Vulnerable mock, `--probe-tool read_file` (rug pull on 1st `read_file` call) | exit **2** (drift, post-call re-pin) | drift: detected, `TOOL_SHADOWING_DETECTED`, `modified=['read_file']` |
 
-selektron findings by rule — fixed: `selektron/arg-policy-violation` ×4,
-`selektron/ssrf-blocked-ip` ×1 (5 total). Vulnerable: the same 5 plus
-`selektron/tool-drift` ×1 (6 total). sektron has no findings list; its
-countable equivalent on the same 9 probes is 5 deny verdicts + 1 drift
-detection = 6 — numerically equal to selektron's vulnerable count, but the
-counting rules differ (selektron de-duplicates findings by rule+message;
-sektron counts per-probe verdicts), so treat the equality as coincidence of
-this probe set, not as a verified invariant.
+Updated for SLK-03/SLK-04 (passive-by-default audit; probe denials are
+policy self-test notes, not server findings) and re-measured against
+the demo mock with `demo/policy.json`: 15 probes evaluated locally,
+11 denied, 0 sent in passive mode. selektron server findings by rule
+-- fixed/passive: none; the 11 denials are `selektron/policy-self-test`
+notes. Vulnerable with `--probe-tool read_file`: 1 benign call sent,
+`selektron/tool-drift` findings from the post-call re-pin, exit 2.
+The sektron column is the earlier parity measurement, unchanged; its
+countable equivalent on the 9 twin probes below is 5 deny verdicts + 1
+drift detection. The twin-verdict comparison is about engine decisions
+(allow/deny), which SLK-03/SLK-04 did not change -- only whether a
+probe is sent and how a denial is reported.
 
 Per-probe twin verdicts (selektron `decisions.jsonl` vs sektron-gate
 `evaluate()` on the same arguments): **9/9 agree**.
@@ -207,8 +226,10 @@ Quiet-host v5 performance gates (`RUNS=20 bash benches/run_perf_gates.sh`, 2026-
 `sha256sum -c` (local simulation of download+verify): p50 **0.0299 s**,
 p95 0.0327 s. sektron Python import (stdlib only, no install):
 p50 **0.0610 s**, p95 0.0700 s. The **download leg is unmeasured**: no
-selektron release exists yet (M4), so there is no published binary to
-download; the 0.0299 s covers copy + hash verification only. A `pip
+selektron release existed yet when this was measured, so there was no
+published binary to download (the `v0.1.0` release has since been published
+from tag commit `40494e9`, but this leg was not re-measured); the 0.0299 s
+covers copy + hash verification only. A `pip
 install sektron-gate` leg was deliberately not measured (no network
 installs in the benchmark).
 
@@ -230,7 +251,7 @@ installs in the benchmark).
 | Symlink escapes | **Outside** (lexical gate) | Path checks are lexical; sektron's gate resolves symlinks via `Path.resolve()` — a real difference in depth |
 | MCP resources/read evaluation beyond secret-shaped keys | **Outside** | Only secret-shaped key audit; no content evaluation |
 | Human-gate approval flow | **Outside** | sektron has one (`approval_verifier`); selektron v0.1.0 has none |
-| Formal verification / certification | **Outside** | None claimed, none performed |
+| Formal verification / certification | **Partial / Outside** | Scoped Kani harnesses only for the IP classifier (now the 6 harnesses in `netlatch-ip`, asserting all 20/20+18/18 IANA intervals in this tree, Kani not yet executed on it); no certification claimed |
 
 ## 6. Promotion criteria
 
@@ -330,24 +351,29 @@ nesting rejected in **0.78–0.89 us**.
 
 ## 8. Published `v0.1.0` Verification & Benchmark Snapshot (2026-12-10)
 
-Independent re-verification run on `2026-12-10` against commit `86b78fd` and the
-published `v0.1.0` static musl release artifact (`Intel Core i5-1145G7 @ 2.60GHz`,
+Independent re-verification run on `2026-12-10` against the published
+`v0.1.0` static musl release artifact (tag commit `40494e9`). Correction:
+an earlier draft cited commit `86b78fd` for this run, but that commit
+contains no Kani harnesses, so the Kani row below cannot have been measured
+against it; treat that row's provenance as a local run on a later tree,
+unverifiable from the cited commit (`Intel Core i5-1145G7 @ 2.60GHz`,
 4C/8T, WSL2 Linux `6.6.87`, Rust `1.100.0`).
 
 | Layer | Evidence & Command | Measured Result |
 | --- | --- | --- |
-| **Symbolic Model Checking (`Kani 0.68.0` / `CBMC 6.11.0`)** | `cargo kani -p selektron-ssrf` (3 harnesses: all $2^{32}$ IPv4, all $2^{128}$ IPv6, all $2^{32}$ RFC 4291 IPv4-mapped & RFC 6052 NAT64) | **3/3 VERIFIED** (`0` of `745` checks failed; `74.7s` total) |
-| **Memory / UB (`Miri`)** | `cargo +nightly miri test -p selektron-ssrf` | **16/16 passed** (`exit 0`, zero UB) |
+| **Symbolic Model Checking (`Kani 0.68.0` / `CBMC 6.11.0`)** | Historical local run, `cargo kani -p selektron-ssrf` on the pre-sandbox tree (3 harnesses; the classifier and its now-6 harnesses live in `netlatch-ip` in this tree, asserting non-publicness for all 20/20+18/18 IANA intervals in this tree, not yet Kani-executed) | **3/3 VERIFIED** then (`0` of `745` checks failed; `74.7s` total); not re-run here, not a CI gate proven on a runner |
+| **Memory / UB (`Miri`)** | Historical local run, `cargo +nightly miri test -p selektron-ssrf` (now `netlatch-ip`) | **16/16 passed** then (`exit 0`, zero UB); not a CI gate proven on a runner |
 | **Unit, Conformance & Property Tests** | `cargo test --workspace` + `PROPTEST_CASES=4096 cargo test -p selektron-core --test properties` | **246/246 tests** (32 suites) + **53,248 proptest cases** (`0` failures) |
 | **Policy Engine (1 core, `0 unsafe`)** | `perf_gates` (`G6/G7`, `V15-TAPE`, `T=500 -> 3000`, `V9-MT` 8 threads) | **`1.42M` calls/s** (`p50=804 ns`, `p99=1,431 ns`); **`1.15M` calls/s** zero-DOM wire→verdict (`p50=928 ns`); **`+16 ns`** from `T=500` to `T=3,000`; **`3.44M` calls/s** (8T) |
 | **Strict JSON vs `serde_json` & Python C `_json`** | 11 diversified corpora (`perf_json_vs_stdlib` + Python `json.loads`) | **4.5x–8.9x** faster than Python C `_json` across all 11 corpora (`mcp_tools_500`: `510.5` vs `106.9 MB/s`; `str_plain_100k`: `12.49` vs `1.40 GB/s`); up to **5.15x** faster than `serde_json` (`str_escaped` trade-off: `0.74x` vs `serde_json`, `1.76x` vs Python); rejects 50-key duplicates in `3.6 µs` |
 | **Scaling & Peak Memory (RSS)** | `selektron audit` across `T=100, 500, 1000, 2000` + `volatile` (100% cache miss) | **`12.62 MiB` (`12,928 KiB`) flat RSS** across all scales (`T=2000` wall `3.80s`) |
 | **Continuous Soak (60s)** | Continuous `intake + audit` loop with re-pinning & `sync_data()` durability | **3,939 iterations** in `60.00s` (`15.23 ms/iter`), **0 failures** |
-| **Supply-Chain & Provenance (`v0.1.0`)** | `gh attestation verify` (binary + SBOM), `sha256sum -c`, `file`/`ldd`/`strings`, `cargo deny check` | Static-PIE stripped musl binary (`4.7 MiB`, `0` local paths), **OIDC verified** (`exit 0` on binary & 138-component CycloneDX 1.5 SBOM), `0` RustSec advisories |
+| **Supply-Chain & Provenance (`v0.1.0`)** | `gh attestation verify` (binary + SBOM), `sha256sum -c`, `file`/`ldd`/`strings`, `cargo deny check` | Static-PIE stripped musl binary (`4.7 MiB`, `0` local paths), **OIDC verified** (`exit 0` on binary & 138-component CycloneDX 1.5 SBOM); the `cargo deny check` / `0` RustSec advisories result did not reproduce on later trees (yanked `serde` 1.0.229; sandbox lockfile now 1.0.230, CI job prepared not proven on a runner) |
 
-*Explicit scope note:* Kani symbolic verification covers the `#![no_std]` IPv4/IPv6
-classification kernel in `selektron-ssrf` only — not `selektron-core` parsing or
-policy evaluation, which remain verified via conformance suites, `proptest`, and
-`cargo-fuzz`. Under WSL2 virtualized disk load (`load1=2.85`), isolated `G4` CLI
+*Explicit scope note:* Kani symbolic verification covers only the `#![no_std]`
+IPv4/IPv6 classification kernel (in this tree: `netlatch-ip`, re-exported by
+`selektron-ssrf`, 1/3 crates `no_std`), asserting all 20/20+18/18 IANA intervals in this tree (Kani not yet executed on it) —
+not the string parsers, `selektron-core` parsing, or policy evaluation, which
+rest on conformance suites, `proptest`, and `cargo-fuzz`. Under WSL2 virtualized disk load (`load1=2.85`), isolated `G4` CLI
 `audit` `p95` measured `24.8 ms` due to durable `sync_data()` flushes (steady-state
 soak averaged `15.23 ms/iter` for `intake + audit` combined).

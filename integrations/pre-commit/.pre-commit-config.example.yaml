@@ -1,0 +1,21 @@
+# Consumer example — copy to .pre-commit-config.yaml in the audited repo.
+# Requires the `selektron` binary on PATH (language: system hooks).
+# The rev below only resolves once .pre-commit-hooks.yaml is at the
+# selektron repo root in a published tag (v0.1.1 candidate: not yet).
+repos:
+  - repo: https://github.com/sektronium/selektron
+    rev: v0.1.1
+    hooks:
+      - id: selektron-hygiene
+      - id: selektron-audit
+        args:
+          - --server-command
+          - "./my-mcp-server"
+          - --policy
+          - policy.json
+          - --manifest
+          - manifest.json
+          - --out
+          - selektron-out
+          - --fail-on
+          - high

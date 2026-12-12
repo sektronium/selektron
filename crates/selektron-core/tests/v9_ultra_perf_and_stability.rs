@@ -141,7 +141,9 @@ fn v9_deep_programmatic_ast_fails_closed_without_stack_overflow() {
             description: "d".to_string(),
             input_schema: deep_schema,
             digest: "0".repeat(64),
+            extra_fields: selektron_core::JsonValue::Object(Vec::new()),
         }],
+        surface: Default::default(),
     };
     let loc = Location::new("manifest.json", 1);
     assert!(manifest.check_self_consistency(&loc).is_empty());
@@ -150,6 +152,7 @@ fn v9_deep_programmatic_ast_fails_closed_without_stack_overflow() {
         name: "ok".to_string(),
         description: "ok".to_string(),
         input_schema: parse_strict(r#"{"type":"object"}"#).unwrap(),
+        extra_fields: selektron_core::JsonValue::Object(Vec::new()),
     };
     let _ = pin_from_definition(&def, &tool_digest(&def).unwrap());
 }

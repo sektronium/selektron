@@ -1,0 +1,28 @@
+[
+  {
+    "type": "issue",
+    "check_name": "selektron/tool-drift",
+    "description": "tool 'read_file' definition drifted from pin",
+    "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "severity": "critical",
+    "location": {
+      "path": "manifest.json",
+      "lines": {
+        "begin": 1
+      }
+    }
+  },
+  {
+    "type": "issue",
+    "check_name": "selektron/ssrf-blocked-ip",
+    "description": "probe URL resolves to 169.254.169.254 (non-public)",
+    "fingerprint": "26cec53060b9ec7de7741fd4d49132a55437a6beca0b3ab6bc9969574c31b1d2",
+    "severity": "major",
+    "location": {
+      "path": "policy.json",
+      "lines": {
+        "begin": 3
+      }
+    }
+  }
+]

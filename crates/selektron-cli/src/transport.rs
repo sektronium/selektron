@@ -7,7 +7,8 @@
 //!
 //! * 4 MiB cap per frame / response / SSE event ([`MAX_PAYLOAD_BYTES`]);
 //! * MCP `protocolVersion` allowlist (enforced by the client, see
-//!   `client.rs`);
+//!   `client.rs`), with the requested/negotiated revision sent as the
+//!   `MCP-Protocol-Version` header on every HTTP request (SLK-05a);
 //! * no automatic redirects (ureq is built with `redirects(0)`, and any
 //!   3xx status is rejected explicitly — ureq returns a 3xx response as
 //!   `Ok` when redirects are disabled, so the status must be checked);
@@ -19,16 +20,21 @@
 //!   deliberate choice, while a DNS name can be rebound to an internal
 //!   address between the operator's check and the connection.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::ToSocketAddrs;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use selektron_core::{parse_strict, JsonValue, MAX_DISCARDED_HEARTBEATS, MAX_PAYLOAD_BYTES};
+use selektron_core::{
+    parse_strict, JsonValue, MAX_DISCARDED_HEARTBEATS, MAX_PAYLOAD_BYTES, MCP_PROTOCOL_VERSIONS,
+    MCP_PROTOCOL_VERSION_REQUESTED,
+};
 use selektron_ssrf::classify;
 
 use crate::headers::RedactedHeader;
@@ -41,6 +47,17 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCARD_BUF_BYTES: usize = 8 * 1024;
 /// How much of a dead stdio server's stderr is kept for diagnosis.
 const STDERR_CAP_BYTES: usize = selektron_core::MAX_STDERR_BYTES;
+/// Global wall-clock bound for one stdio server session (SLK-02), on top of
+/// the per-request [`READ_TIMEOUT`]: a server that keeps answering just
+/// inside every per-request deadline still cannot hold the audit (or a CI
+/// job) open forever.
+const GLOBAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Grace for the server to exit on stdin EOF before SIGTERM to its group.
+const TERMINATE_EOF_GRACE: Duration = Duration::from_millis(250);
+/// Grace after SIGTERM to the server's process group before SIGKILL.
+const TERMINATE_TERM_GRACE: Duration = Duration::from_millis(500);
+/// Poll interval while waiting for the server group to disappear.
+const TERMINATE_POLL: Duration = Duration::from_millis(20);
 
 /// What a transport reports when it fails. Every variant maps to exit
 /// code 3 (transport / protocol error) in the CLI.
@@ -324,14 +341,257 @@ pub trait McpTransport {
     }
     fn notify(&mut self, notification_json: &str) -> Result<(), TransportError>;
     fn close(&mut self);
+    /// Record the protocol version negotiated at `initialize`
+    /// (SLK-05a). HTTP transports send it as the
+    /// `MCP-Protocol-Version` header on every subsequent request;
+    /// stdio has no headers and ignores it. Called by the client only
+    /// after the version passed the allowlist check.
+    fn set_protocol_version(&mut self, _version: &str) {}
 }
 
 /// Where a server lives: a stdio child command, or an already-running
 /// HTTP(S) server.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ServerSource {
-    Command(Vec<String>),
-    Url(String),
+    Command {
+        argv: Vec<String>,
+        /// Environment variable *names* the operator explicitly released to
+        /// the stdio server (`--server-env NAME`, repeatable). Everything
+        /// else in selektron's environment is withheld (SLK-02).
+        server_env: Vec<String>,
+        /// Explicit key=value environment pairs from `--mcp-config` (applied
+        /// on top of `env_clear()`, never inheriting ambient CI secrets).
+        /// Values are withheld from `Debug` output.
+        extra_env: Vec<(String, String)>,
+    },
+    Url {
+        url: String,
+        /// SLK-18 HTTP options (`--cacert`, proxy-from-env).
+        options: HttpOptions,
+    },
+}
+
+impl fmt::Debug for ServerSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ServerSource::Command {
+                argv,
+                server_env,
+                extra_env,
+            } => {
+                let extra_names: Vec<&str> = extra_env.iter().map(|(k, _)| k.as_str()).collect();
+                f.debug_struct("Command")
+                    .field("argv", argv)
+                    .field("server_env", server_env)
+                    .field("extra_env_keys", &extra_names)
+                    .finish()
+            }
+            ServerSource::Url { url, options } => f
+                .debug_struct("Url")
+                .field("url", &selektron_core::redact_secrets(url))
+                .field("options", options)
+                .finish(),
+        }
+    }
+}
+
+/// SLK-18: operator HTTP options for remote/corporate servers.
+///
+/// * `cacert`: PEM file with extra CA certificate(s) trusted **in
+///   addition to** the built-in webpki roots (additive, unlike curl's
+///   replacing `--cacert`, so enabling it never drops public roots).
+/// * `proxy`: explicit proxy URL; when `None` and `proxy_from_env` is
+///   true, `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` (and lowercase forms)
+///   are honored per scheme, with `NO_PROXY` bypass. Resolution is done
+///   here rather than by ureq's `proxy-from-env` reader, which ignores
+///   `NO_PROXY` and the target scheme; the ureq feature is enabled but
+///   its reader is always disabled in favor of this explicit one.
+/// * OAuth discovery/refresh is NOT implemented (no primary spec in this
+///   codebase); a bearer token is supplied as a static header via
+///   `--header-env Authorization=ENV_VAR`, as before.
+#[derive(Debug, Clone, Default)]
+pub struct HttpOptions {
+    pub cacert: Option<PathBuf>,
+    pub proxy: Option<String>,
+    pub proxy_from_env: bool,
+}
+
+impl HttpOptions {
+    /// Options from the CLI: `--cacert` plus proxy-from-env enabled.
+    #[must_use]
+    pub fn from_cli(cacert: Option<PathBuf>) -> Self {
+        Self {
+            cacert,
+            proxy: None,
+            proxy_from_env: true,
+        }
+    }
+
+    /// Effective proxy URL for `target`, or `None` for a direct
+    /// connection. An invalid proxy value is an error (fail-closed:
+    /// never silently fall back to direct).
+    fn effective_proxy(&self, target: &ParsedUrl) -> Result<Option<String>, TransportError> {
+        if let Some(proxy) = &self.proxy {
+            validate_proxy_url(proxy)?;
+            return Ok(Some(proxy.clone()));
+        }
+        if !self.proxy_from_env {
+            return Ok(None);
+        }
+        proxy_from_env(target, |name| std::env::var(name).ok())
+    }
+}
+
+/// SLK-18: resolve the proxy for `target` from environment values
+/// supplied by `get` (injectable for tests; no env mutation needed).
+fn proxy_from_env(
+    target: &ParsedUrl,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>, TransportError> {
+    let names: &[&str] = if target.scheme == "https" {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    let Some(proxy) = names
+        .iter()
+        .filter_map(|name| get(name))
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    if no_proxy_matches(
+        target,
+        get("NO_PROXY").or_else(|| get("no_proxy")).as_deref(),
+    ) {
+        return Ok(None);
+    }
+    validate_proxy_url(&proxy)?;
+    Ok(Some(proxy))
+}
+
+/// SLK-18: `NO_PROXY` matching — `*`, exact host, `.suffix` / `suffix`
+/// domain suffix, each optionally with `:port`. Case-insensitive.
+fn no_proxy_matches(target: &ParsedUrl, no_proxy: Option<&str>) -> bool {
+    let Some(list) = no_proxy else { return false };
+    let host = target.host.to_ascii_lowercase();
+    list.split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .any(|entry| {
+            if entry == "*" {
+                return true;
+            }
+            let entry = entry.to_ascii_lowercase();
+            let (entry_host, entry_port) = match entry.rsplit_once(':') {
+                Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) && !p.is_empty() => {
+                    (h, p.parse::<u16>().ok())
+                }
+                _ => (entry.as_str(), None),
+            };
+            if entry_port.is_some_and(|port| port != target.port) {
+                return false;
+            }
+            let entry_host = entry_host.strip_prefix('.').unwrap_or(entry_host);
+            host == entry_host || host.ends_with(&format!(".{entry_host}"))
+        })
+}
+
+/// SLK-18: only `http://` proxies (CONNECT for https targets); SOCKS
+/// would need ureq's `socks-proxy` feature and is rejected explicitly.
+fn validate_proxy_url(proxy: &str) -> Result<(), TransportError> {
+    if let Some((scheme, _)) = proxy.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("http") {
+            return Err(protocol(format!(
+                "unsupported proxy scheme {scheme:?} (only http:// proxies are supported)"
+            )));
+        }
+    }
+    // ureq accepts `http://` with an empty host; require a real endpoint.
+    proxy_endpoint(proxy)?;
+    ureq::Proxy::new(proxy)
+        .map(|_| ())
+        .map_err(|e| protocol(format!("invalid proxy configuration: {e}")))
+}
+
+/// SLK-18: host/port ureq will resolve for `proxy` (its CONNECT/absolute-
+/// URI endpoint), so the pinned resolver can pin exactly that endpoint.
+fn proxy_endpoint(proxy: &str) -> Result<(String, u16), TransportError> {
+    let rest = proxy.split_once("://").map_or(proxy, |(_, rest)| rest);
+    let authority = rest.trim_end_matches('/');
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, tail) = bracketed
+            .split_once(']')
+            .ok_or_else(|| protocol("invalid proxy IPv6 authority"))?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(8080);
+        return Ok((host.to_string(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() => Ok((
+            host.to_string(),
+            port.parse::<u16>()
+                .map_err(|_| protocol("invalid proxy port"))?,
+        )),
+        _ if !authority.is_empty() => Ok((authority.to_string(), 8080)),
+        _ => Err(protocol("invalid proxy configuration: empty host")),
+    }
+}
+
+/// SLK-18: rustls client config trusting webpki roots plus the extra CA
+/// certificate(s) in the `--cacert` PEM file. Fails closed when the file
+/// is unreadable or holds no parsable certificate.
+fn tls_config_with_cacert(cacert: &Path) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    use base64::Engine as _;
+    let pem = std::fs::read_to_string(cacert)
+        .map_err(|e| io_err(&format!("reading --cacert {}", cacert.display()), e))?;
+    let mut roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let mut added = 0usize;
+    let mut block = String::new();
+    let mut in_block = false;
+    for line in pem.lines() {
+        let line = line.trim();
+        if line == "-----BEGIN CERTIFICATE-----" {
+            in_block = true;
+            block.clear();
+        } else if line == "-----END CERTIFICATE-----" && in_block {
+            in_block = false;
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(&block)
+                .map_err(|e| protocol(format!("--cacert: invalid PEM base64: {e}")))?;
+            let cert = rustls_pki_types::CertificateDer::from(der);
+            roots
+                .add(cert)
+                .map_err(|e| protocol(format!("--cacert: unparsable CA certificate: {e}")))?;
+            added += 1;
+        } else if in_block {
+            block.push_str(line);
+        }
+    }
+    if added == 0 {
+        return Err(protocol(
+            "--cacert file contains no CERTIFICATE block".to_string(),
+        ));
+    }
+    // Same ring provider ureq's tls backend uses; deprecated upstream in
+    // favor of post-quantum providers this tree does not carry.
+    #[allow(deprecated)]
+    let config = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+    .map_err(|e| protocol(format!("--cacert: TLS configuration failed: {e}")))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(Arc::new(config))
 }
 
 /// Build the transport for a server source. HTTP targets get the DNS /
@@ -344,25 +604,43 @@ pub enum ServerSource {
 /// client falls back to [`LegacyHttpTransport`]. The fallback is recorded
 /// in the returned transport; a server that answers neither way is a
 /// transport error.
+#[allow(dead_code)]
 pub fn connect(
     source: &ServerSource,
     headers: &[RedactedHeader],
 ) -> Result<Box<dyn McpTransport>, TransportError> {
+    connect_with_timeout(source, headers, READ_TIMEOUT)
+}
+
+pub fn connect_with_timeout(
+    source: &ServerSource,
+    headers: &[RedactedHeader],
+    timeout: Duration,
+) -> Result<Box<dyn McpTransport>, TransportError> {
     match source {
-        ServerSource::Command(cmd) => {
-            if cmd.is_empty() {
+        ServerSource::Command {
+            argv,
+            server_env,
+            extra_env,
+        } => {
+            if argv.is_empty() {
                 return Err(protocol("--server-command must name a program"));
             }
-            Ok(Box::new(StdioTransport::new(cmd)?))
+            Ok(Box::new(StdioTransport::new_with_extra_env(
+                argv, timeout, server_env, extra_env,
+            )?))
         }
-        ServerSource::Url(url) => {
+        ServerSource::Url { url, options } => {
             let parsed = parse_url(url)?;
-            let pinned = resolve_and_pin_http_target(&parsed)?;
+            let proxy = options.effective_proxy(&parsed)?;
+            let pinned = resolve_and_pin_http_target(&parsed, proxy.as_deref())?;
             Ok(Box::new(HttpTransport::with_pinned_timeout(
                 url.clone(),
                 headers,
-                READ_TIMEOUT,
+                timeout,
                 pinned,
+                options.clone(),
+                proxy,
             )?))
         }
     }
@@ -521,7 +799,36 @@ impl ureq::Resolver for PinnedResolver {
 /// bound to the exact validated `SocketAddr`s (V14-SEC).
 pub(crate) fn resolve_and_pin_http_target(
     url: &ParsedUrl,
+    proxy: Option<&str>,
 ) -> Result<PinnedResolver, TransportError> {
+    // SLK-18: with an operator-configured proxy, ureq resolves the proxy
+    // endpoint (not the target), so pin exactly that endpoint. Target
+    // DNS resolution is delegated to the proxy — that is the point of a
+    // corporate proxy, and the trust boundary: whoever controls the
+    // proxy env controls where target names resolve. The target URL is
+    // still parsed/validated, redirects stay 0, and without a proxy the
+    // DNS pinning + SSRF check below is unchanged.
+    if let Some(proxy) = proxy {
+        let (host, port) = proxy_endpoint(proxy)?;
+        let expected_netloc = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| io_err(&format!("resolving proxy host {host:?}"), e))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(protocol(format!(
+                "proxy host {host:?} resolved to no addresses"
+            )));
+        }
+        return Ok(PinnedResolver {
+            expected_netloc,
+            addrs,
+        });
+    }
     let expected_netloc = format!("{}:{}", url.formatted_host(), url.port);
     if let Ok(ip) = url.host.parse::<std::net::IpAddr>() {
         // Explicit IP literal: operator's choice; pin directly to that socket addr.
@@ -559,7 +866,7 @@ pub(crate) fn resolve_and_pin_http_target(
 
 #[cfg(test)]
 pub fn check_http_target(url: &ParsedUrl) -> Result<(), TransportError> {
-    resolve_and_pin_http_target(url).map(|_| ())
+    resolve_and_pin_http_target(url, None).map(|_| ())
 }
 
 /// Resolve a possibly-relative endpoint URL against a base URL, and check
@@ -625,8 +932,253 @@ pub struct StdioTransport {
     stdin: Option<ChildStdin>,
     stdout_rx: Receiver<Result<Option<String>, TransportError>>,
     read_timeout: Duration,
+    /// Absolute end of the whole session ([`GLOBAL_TIMEOUT`] from spawn).
+    global_deadline: Instant,
     stderr_text: Arc<Mutex<String>>,
     write_buf: Vec<u8>,
+    /// Private temporary working directory of the server; removed when the
+    /// transport terminates. `None` once removed.
+    workdir: Option<PathBuf>,
+    /// Whether group signalling was verified safe at spawn (see
+    /// [`verify_process_group`]). Always `false` off Unix, where only the
+    /// direct child can be killed.
+    group_verified: bool,
+    terminated: bool,
+}
+
+/// Environment variables passed through to the audited stdio server by
+/// default (SLK-02). The list is deliberately minimal:
+///
+/// * `PATH` — the server (e.g. an `npx`/`python3` wrapper) must be able to
+///   find its own interpreter/helpers; it names directories, not secrets.
+/// * `LANG`, `LC_ALL`, `LC_CTYPE` — locale/encoding so text handling matches
+///   the operator's environment; no credential material.
+///
+/// Everything else — CI job secrets, tokens, `--header-env` variables — is
+/// withheld. `HOME` and `TMPDIR` are *not* inherited: they are set to the
+/// server's private temporary directory, so config/credential lookup under
+/// the operator's real home and writes into the workspace cwd do not happen
+/// by default. The operator can release individual variables explicitly
+/// with `--server-env NAME`.
+const PASSTHROUGH_ENV: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    // Windows: many runtimes refuse to start without these; they name
+    // system directories, not secrets.
+    #[cfg(windows)]
+    "SystemRoot",
+    #[cfg(windows)]
+    "WINDIR",
+];
+
+/// A releasable environment variable name: `[A-Za-z_][A-Za-z0-9_]*`.
+#[must_use]
+pub fn is_valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    match bytes.next() {
+        Some(b) if b.is_ascii_alphabetic() || b == b'_' => {}
+        _ => return false,
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Build the audited server's complete environment (SLK-02): passthrough
+/// list + `HOME`/`TMPDIR` pinned to its private workdir + the operator's
+/// explicit `--server-env` releases (which may override the defaults).
+/// `parent` looks up selektron's own environment. A released name that is
+/// invalid or unset is an error — fail closed, never silently ignored.
+fn build_child_env<F>(
+    workdir: &Path,
+    server_env: &[String],
+    parent: F,
+) -> Result<Vec<(OsString, OsString)>, TransportError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let mut env: Vec<(OsString, OsString)> = Vec::new();
+    let mut set = |key: &str, value: OsString| {
+        if let Some(slot) = env.iter_mut().find(|(k, _)| k == key) {
+            slot.1 = value;
+        } else {
+            env.push((OsString::from(key), value));
+        }
+    };
+    for name in PASSTHROUGH_ENV {
+        if let Some(value) = parent(name) {
+            set(name, value);
+        }
+    }
+    set("HOME", workdir.as_os_str().to_os_string());
+    set("TMPDIR", workdir.as_os_str().to_os_string());
+    set("PWD", workdir.as_os_str().to_os_string());
+    #[cfg(windows)]
+    {
+        set("TEMP", workdir.as_os_str().to_os_string());
+        set("TMP", workdir.as_os_str().to_os_string());
+        set("USERPROFILE", workdir.as_os_str().to_os_string());
+    }
+    for name in server_env {
+        if !is_valid_env_name(name) {
+            return Err(protocol(format!(
+                "--server-env {name:?}: invalid environment variable name"
+            )));
+        }
+        let value = parent(name).ok_or_else(|| {
+            protocol(format!(
+                "--server-env {name}: environment variable is not set"
+            ))
+        })?;
+        set(name, value);
+    }
+    Ok(env)
+}
+
+/// Create the server's private temporary working directory (0700 on Unix).
+/// Fail-closed: any error aborts the spawn instead of falling back to
+/// selektron's own cwd.
+fn create_server_workdir() -> Result<PathBuf, TransportError> {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let base = std::env::temp_dir();
+    for _ in 0..16 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = base.join(format!(
+            "selektron-server-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                }
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(io_err(
+                    &format!("creating server workdir {}", dir.display()),
+                    e,
+                ))
+            }
+        }
+    }
+    Err(protocol("could not create a unique server workdir"))
+}
+
+/// Process-group id of `pid` from `/proc/<pid>/stat` (Linux), or `None`.
+#[cfg(target_os = "linux")]
+fn proc_pgrp(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 2 (comm) may contain spaces/parens; fields after the last ')'
+    // are: state ppid pgrp ...
+    let rest = stat.rsplit_once(')')?.1;
+    let mut fields = rest.split_whitespace();
+    let _state = fields.next()?;
+    let _ppid = fields.next()?;
+    fields.next()?.parse().ok()
+}
+
+/// Decide, right after spawn, whether signalling the child's process group
+/// (`kill -- -<child_pid>`) is safe: the child must lead its own group
+/// (`process_group(0)`) and that group must not be selektron's own group
+/// (pid reuse of a dead group leader could otherwise merge the child into
+/// our group). On Linux both facts are read from `/proc`; if the child
+/// already exited, its pid cannot be a pre-existing group we belong to as
+/// long as it differs from our own pgrp, so group cleanup of any
+/// grandchildren it left is still allowed. Other Unixes have no `/proc`
+/// check here and trust `process_group(0)`; non-Unix has no groups.
+fn verify_process_group(child_pid: u32) -> bool {
+    if child_pid <= 1 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let own_pgrp = proc_pgrp(std::process::id());
+        if own_pgrp == Some(child_pid) {
+            return false;
+        }
+        match proc_pgrp(child_pid) {
+            Some(pgrp) => pgrp == child_pid,
+            None => true, // already exited; grandchildren may remain
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Whether any process still belongs to group `pgid`.
+fn process_group_exists(pgid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if let Ok(pid) = name.parse::<u32>() {
+                    if proc_pgrp(pid) == Some(pgid) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        signal_process_group(pgid, "0")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        false
+    }
+}
+
+/// Send `signal` (`"TERM"`, `"KILL"`, `"0"`) to process group `pgid` via
+/// the system `kill` utility. std exposes no signal API and this crate is
+/// `#![forbid(unsafe_code)]`, so no `libc::kill`/`pre_exec` is used; the
+/// helper itself runs with a cleared environment. Returns whether the
+/// signal was delivered (group existed). Only ever called with a pgid
+/// that passed [`verify_process_group`] for our own spawned child.
+fn signal_process_group(pgid: u32, signal: &str) -> bool {
+    #[cfg(unix)]
+    {
+        if pgid <= 1 {
+            return false;
+        }
+        let kill = ["/bin/kill", "/usr/bin/kill"]
+            .iter()
+            .map(Path::new)
+            .find(|p| p.exists())
+            .map_or_else(|| PathBuf::from("kill"), Path::to_path_buf);
+        Command::new(kill)
+            .args(["-s", signal, "--", &format!("-{pgid}")])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pgid, signal);
+        false
+    }
 }
 
 /// Truncate `text` to at most `max_bytes` without ever splitting a
@@ -642,24 +1194,86 @@ fn truncate_utf8_cap(text: &mut String, max_bytes: usize) {
 }
 
 impl StdioTransport {
+    // `new`/`new_with_timeout` are the no-release conveniences used by
+    // tests; production goes through `new_with_options` via `connect`.
+    #[allow(dead_code)]
     pub fn new(command: &[String]) -> Result<Self, TransportError> {
         Self::new_with_timeout(command, READ_TIMEOUT)
     }
 
     /// Spawn a stdio child process with an explicit per-request read timeout
     /// (REL-1: prevents a silent or hanging stdio server from blocking forever).
+    #[allow(dead_code)]
     pub fn new_with_timeout(
         command: &[String],
         read_timeout: Duration,
     ) -> Result<Self, TransportError> {
+        Self::new_with_options(command, read_timeout, &[])
+    }
+
+    /// Spawn the audited stdio server isolated from selektron (SLK-02):
+    /// cleared environment (minimal passthrough + explicit `--server-env`
+    /// releases only), a private temporary cwd, and its own process group
+    /// so termination reaches grandchildren too. The server still runs as
+    /// the same OS user with the same network — this is containment of
+    /// inherited state, not a sandbox (see `docs/THREAT_MODEL.md` TM-13).
+    #[allow(dead_code)]
+    pub fn new_with_options(
+        command: &[String],
+        read_timeout: Duration,
+        server_env: &[String],
+    ) -> Result<Self, TransportError> {
+        Self::new_with_extra_env(command, read_timeout, server_env, &[])
+    }
+
+    pub fn new_with_extra_env(
+        command: &[String],
+        read_timeout: Duration,
+        server_env: &[String],
+        extra_env: &[(String, String)],
+    ) -> Result<Self, TransportError> {
+        let workdir = create_server_workdir()?;
+        let mut env = match build_child_env(&workdir, server_env, |name| std::env::var_os(name)) {
+            Ok(env) => env,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&workdir);
+                return Err(e);
+            }
+        };
+        for (k, v) in extra_env {
+            if !is_valid_env_name(k) || v.contains('\0') {
+                let _ = std::fs::remove_dir_all(&workdir);
+                return Err(protocol(format!(
+                    "mcp config env variable {k:?} has an invalid name or NUL byte"
+                )));
+            }
+            if let Some(slot) = env.iter_mut().find(|(ek, _)| ek == k.as_str()) {
+                slot.1 = OsString::from(v);
+            } else {
+                env.push((OsString::from(k), OsString::from(v)));
+            }
+        }
         let mut cmd = Command::new(&command[0]);
         cmd.args(&command[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| io_err(&format!("spawning {:?}", command[0]), e))?;
+            .stderr(Stdio::piped())
+            .env_clear()
+            .envs(env)
+            .current_dir(&workdir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&workdir);
+                return Err(io_err(&format!("spawning {:?}", command[0]), e));
+            }
+        };
+        let group_verified = verify_process_group(child.id());
         let stdin = child.stdin.take();
         let stdout = child
             .stdout
@@ -714,9 +1328,82 @@ impl StdioTransport {
             stdin,
             stdout_rx,
             read_timeout,
+            global_deadline: Instant::now() + GLOBAL_TIMEOUT,
             stderr_text,
             write_buf: Vec::with_capacity(256),
+            workdir: Some(workdir),
+            group_verified,
+            terminated: false,
         })
+    }
+
+    /// Whether the direct child has exited (reaping it if so).
+    fn child_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
+    /// Whether the whole server process group is gone. Without a verified
+    /// group (non-Unix) this degrades to the direct child only.
+    fn group_gone(&mut self) -> bool {
+        let exited = self.child_exited();
+        if !self.group_verified {
+            return exited;
+        }
+        exited && !process_group_exists(self.child.id())
+    }
+
+    /// Poll until the group is gone or `grace` elapses. With
+    /// `stop_when_child_exits`, returns as soon as the direct child exits
+    /// even if grandchildren remain (EOF phase: no point waiting longer
+    /// for a child that already left).
+    fn wait_group_gone(&mut self, grace: Duration, stop_when_child_exits: bool) -> bool {
+        let deadline = Instant::now() + grace;
+        loop {
+            if self.group_gone() {
+                return true;
+            }
+            if stop_when_child_exits && self.child_exited() {
+                return false;
+            }
+            if Instant::now() >= deadline {
+                return self.group_gone();
+            }
+            std::thread::sleep(TERMINATE_POLL);
+        }
+    }
+
+    /// Terminate the audited server and its whole process group (SLK-02):
+    /// close stdin (EOF), short grace, SIGTERM to the group, short grace,
+    /// SIGKILL to the group; reap the child and remove its workdir.
+    /// Idempotent; also the `Drop` path, so no exit route leaves orphans.
+    /// Only the group created for our own child at spawn is ever signalled.
+    fn terminate(&mut self) {
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
+        drop(self.stdin.take());
+        if !self.wait_group_gone(TERMINATE_EOF_GRACE, true) {
+            let pgid = self.child.id();
+            let termed = self.group_verified && signal_process_group(pgid, "TERM");
+            if !termed {
+                // No verified group (or no kill utility): at least the
+                // direct child dies. Grandchildren may survive off Unix —
+                // documented degradation, see THREAT_MODEL TM-13.
+                let _ = self.child.kill();
+            }
+            if !self.wait_group_gone(TERMINATE_TERM_GRACE, false) {
+                if self.group_verified {
+                    let _ = signal_process_group(pgid, "KILL");
+                }
+                let _ = self.child.kill();
+                let _ = self.wait_group_gone(TERMINATE_TERM_GRACE, false);
+            }
+        }
+        let _ = self.child.wait();
+        if let Some(workdir) = self.workdir.take() {
+            let _ = std::fs::remove_dir_all(workdir);
+        }
     }
 
     fn stderr_snippet(&self) -> String {
@@ -754,6 +1441,17 @@ impl StdioTransport {
         expected_raw_result: Option<&[u8]>,
         capture_raw_result: bool,
     ) -> Result<CachedRpcResult, TransportError> {
+        if Instant::now() >= self.global_deadline {
+            self.terminate();
+            return Err(io_err(
+                "reading from stdio server",
+                format!(
+                    "global session timeout of {}s exceeded{}",
+                    GLOBAL_TIMEOUT.as_secs(),
+                    self.stderr_snippet()
+                ),
+            ));
+        }
         self.send_line(request_json)?;
         let expected_id_val = JsonValue::Number(id as f64);
         let exact_prefix = if expected_raw_result.is_some() || capture_raw_result {
@@ -761,17 +1459,23 @@ impl StdioTransport {
         } else {
             None
         };
-        let deadline = Instant::now() + self.read_timeout;
+        let global_bound = self.global_deadline <= Instant::now() + self.read_timeout;
+        let deadline = (Instant::now() + self.read_timeout).min(self.global_deadline);
         let mut discarded = 0usize;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                let _ = self.child.kill();
+                self.terminate();
                 return Err(io_err(
                     "reading from stdio server",
                     format!(
-                        "timed out after {}ms waiting for response {id}{}",
+                        "timed out after {}ms waiting for response {id}{}{}",
                         self.read_timeout.as_millis(),
+                        if global_bound {
+                            " (global session timeout)"
+                        } else {
+                            ""
+                        },
                         self.stderr_snippet()
                     ),
                 ));
@@ -779,7 +1483,7 @@ impl StdioTransport {
             let received = match self.stdout_rx.recv_timeout(remaining) {
                 Ok(item) => item?,
                 Err(RecvTimeoutError::Timeout) => {
-                    let _ = self.child.kill();
+                    self.terminate();
                     return Err(io_err(
                         "reading from stdio server",
                         format!(
@@ -859,12 +1563,139 @@ impl StdioTransport {
     }
 }
 
+/// A stdio server child spawned with the SLK-02 isolation (cleared
+/// environment, private workdir, own process group), exposed as raw
+/// pipes for the `wrap` runtime proxy (SLK-12), which must forward
+/// frames byte-for-byte and therefore cannot use the request/response
+/// [`StdioTransport`]. Termination mirrors `StdioTransport::terminate`:
+/// EOF grace, SIGTERM to the verified group, SIGKILL, reap, workdir
+/// removal; `Drop` runs it on every exit path.
+pub(crate) struct IsolatedChild {
+    child: Child,
+    pub stdin: Option<std::process::ChildStdin>,
+    pub stdout: Option<std::process::ChildStdout>,
+    pub stderr: Option<std::process::ChildStderr>,
+    workdir: Option<PathBuf>,
+    group_verified: bool,
+    terminated: bool,
+}
+
+pub(crate) fn spawn_isolated(
+    command: &[String],
+    server_env: &[String],
+) -> Result<IsolatedChild, TransportError> {
+    if command.is_empty() {
+        return Err(protocol("--server-command must name a program"));
+    }
+    let workdir = create_server_workdir()?;
+    let env = match build_child_env(&workdir, server_env, |name| std::env::var_os(name)) {
+        Ok(env) => env,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&workdir);
+            return Err(e);
+        }
+    };
+    let mut cmd = Command::new(&command[0]);
+    cmd.args(&command[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear()
+        .envs(env)
+        .current_dir(&workdir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&workdir);
+            return Err(io_err(&format!("spawning {:?}", command[0]), e));
+        }
+    };
+    let group_verified = verify_process_group(child.id());
+    Ok(IsolatedChild {
+        stdin: child.stdin.take(),
+        stdout: child.stdout.take(),
+        stderr: child.stderr.take(),
+        child,
+        workdir: Some(workdir),
+        group_verified,
+        terminated: false,
+    })
+}
+
+impl IsolatedChild {
+    fn child_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
+    fn group_gone(&mut self) -> bool {
+        let exited = self.child_exited();
+        if !self.group_verified {
+            return exited;
+        }
+        exited && !process_group_exists(self.child.id())
+    }
+
+    fn wait_group_gone(&mut self, grace: Duration, stop_when_child_exits: bool) -> bool {
+        let deadline = Instant::now() + grace;
+        loop {
+            if self.group_gone() {
+                return true;
+            }
+            if stop_when_child_exits && self.child_exited() {
+                return false;
+            }
+            if Instant::now() >= deadline {
+                return self.group_gone();
+            }
+            std::thread::sleep(TERMINATE_POLL);
+        }
+    }
+
+    /// Close stdin and terminate the whole process group (SLK-02).
+    /// Idempotent.
+    pub(crate) fn terminate(&mut self) {
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
+        drop(self.stdin.take());
+        if !self.wait_group_gone(TERMINATE_EOF_GRACE, true) {
+            let pgid = self.child.id();
+            let termed = self.group_verified && signal_process_group(pgid, "TERM");
+            if !termed {
+                let _ = self.child.kill();
+            }
+            if !self.wait_group_gone(TERMINATE_TERM_GRACE, false) {
+                if self.group_verified {
+                    let _ = signal_process_group(pgid, "KILL");
+                }
+                let _ = self.child.kill();
+                let _ = self.wait_group_gone(TERMINATE_TERM_GRACE, false);
+            }
+        }
+        let _ = self.child.wait();
+        if let Some(workdir) = self.workdir.take() {
+            let _ = std::fs::remove_dir_all(workdir);
+        }
+    }
+}
+
+impl Drop for IsolatedChild {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
 impl Drop for StdioTransport {
     fn drop(&mut self) {
-        // Close stdin first (EOF for the child), then guarantee termination.
-        drop(self.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // EOF, then TERM/KILL to the whole process group, reap, and remove
+        // the private workdir — no orphaned grandchildren (SLK-02).
+        self.terminate();
     }
 }
 
@@ -890,9 +1721,8 @@ impl McpTransport for StdioTransport {
     }
 
     fn close(&mut self) {
-        // EOF the child; Drop (kill+wait) runs right after in practice.
-        drop(self.stdin.take());
-        let _ = self.child.try_wait();
+        // Terminate the server group now, not only at Drop (SLK-02).
+        self.terminate();
     }
 }
 
@@ -937,26 +1767,64 @@ fn id_matches(value: &JsonValue, expected: u64) -> bool {
 /// Agent for single HTTP request/response cycles (Streamable POST and Legacy
 /// POST). Configures `.timeout(read_timeout)` so a slow-headers or slow-body
 /// drip server cannot defeat `SO_RCVTIMEO` (W4-HIGH-1 R1).
-fn build_post_agent(read_timeout: Duration, pinned: PinnedResolver) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .redirects(0) // never follow redirects; a 3xx is an error below
-        .resolver(pinned)
-        .timeout_connect(CONNECT_TIMEOUT.min(read_timeout))
-        .timeout_read(read_timeout)
-        .timeout(read_timeout)
-        .build()
+fn build_post_agent(
+    read_timeout: Duration,
+    pinned: PinnedResolver,
+    options: &HttpOptions,
+    proxy: Option<&str>,
+) -> Result<ureq::Agent, TransportError> {
+    Ok(apply_http_options(
+        ureq::AgentBuilder::new()
+            .redirects(0) // never follow redirects; a 3xx is an error below
+            .resolver(pinned)
+            .timeout_connect(CONNECT_TIMEOUT.min(read_timeout))
+            .timeout_read(read_timeout)
+            .timeout(read_timeout),
+        options,
+        proxy,
+    )?
+    .build())
+}
+
+/// SLK-18: apply `--cacert` TLS config and the resolved proxy to an
+/// agent builder. ureq's own proxy-from-env reader is always disabled:
+/// proxy resolution already happened explicitly (scheme + NO_PROXY).
+fn apply_http_options(
+    mut builder: ureq::AgentBuilder,
+    options: &HttpOptions,
+    proxy: Option<&str>,
+) -> Result<ureq::AgentBuilder, TransportError> {
+    builder = builder.try_proxy_from_env(false);
+    if let Some(cacert) = &options.cacert {
+        builder = builder.tls_config(tls_config_with_cacert(cacert)?);
+    }
+    if let Some(proxy) = proxy {
+        let proxy = ureq::Proxy::new(proxy)
+            .map_err(|e| protocol(format!("invalid proxy configuration: {e}")))?;
+        builder = builder.proxy(proxy);
+    }
+    Ok(builder)
 }
 
 /// Agent for long-lived Legacy SSE GET streams: keeps the stream open across
 /// multiple requests while each individual wait enforces an absolute deadline
 /// via [`SseChannel::next_event_before`] (W3-HIGH-1 R2).
-fn build_sse_agent(read_timeout: Duration, pinned: PinnedResolver) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .redirects(0)
-        .resolver(pinned)
-        .timeout_connect(CONNECT_TIMEOUT.min(read_timeout))
-        .timeout_read(read_timeout)
-        .build()
+fn build_sse_agent(
+    read_timeout: Duration,
+    pinned: PinnedResolver,
+    options: &HttpOptions,
+    proxy: Option<&str>,
+) -> Result<ureq::Agent, TransportError> {
+    Ok(apply_http_options(
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .resolver(pinned)
+            .timeout_connect(CONNECT_TIMEOUT.min(read_timeout))
+            .timeout_read(read_timeout),
+        options,
+        proxy,
+    )?
+    .build())
 }
 
 fn ureq_err(context: &str, err: ureq::Error) -> TransportError {
@@ -1069,18 +1937,35 @@ fn check_status(status: u16) -> Result<(), TransportError> {
     }
 }
 
+/// Header carrying the negotiated MCP revision on every HTTP request
+/// (SLK-05a). Before `initialize` completes it carries the requested
+/// revision ([`MCP_PROTOCOL_VERSION_REQUESTED`]); afterwards, the
+/// negotiated one.
+const MCP_PROTOCOL_VERSION_HEADER: &str = "MCP-Protocol-Version";
+
 fn apply_headers(
     mut request: ureq::Request,
     headers: &[RedactedHeader],
     session_id: Option<&str>,
+    protocol_version: &str,
 ) -> ureq::Request {
     if let Some(session) = session_id {
         request = request.set("Mcp-Session-Id", session);
     }
     for header in headers {
+        // SLK-05a: the protocol-version header is owned by the
+        // negotiation, not by the operator. A `--header-env` entry
+        // naming it (any casing) is dropped instead of overriding or
+        // duplicating the negotiated value on the wire.
+        if header
+            .name()
+            .eq_ignore_ascii_case(MCP_PROTOCOL_VERSION_HEADER)
+        {
+            continue;
+        }
         request = request.set(header.name(), header.value());
     }
-    request
+    request.set(MCP_PROTOCOL_VERSION_HEADER, protocol_version)
 }
 
 /// POST a JSON-RPC request and return the live `ureq::Response` so callers can
@@ -1091,13 +1976,14 @@ fn post_raw(
     url: &str,
     headers: &[RedactedHeader],
     session_id: Option<&str>,
+    protocol_version: &str,
     body: &str,
 ) -> Result<ureq::Response, TransportError> {
     let request = agent
         .post(url)
         .set("Accept", "application/json, text/event-stream")
         .set("Content-Type", "application/json");
-    let request = apply_headers(request, headers, session_id);
+    let request = apply_headers(request, headers, session_id, protocol_version);
     request
         .send_string(body)
         .map_err(|e| ureq_err("POST JSON-RPC request", e))
@@ -1107,21 +1993,38 @@ fn post_raw(
 /// rebinding / CSRF mitigation audit). Sends an unauthenticated probe with
 /// `Origin: https://untrusted.invalid`; returns `Some(status)` if accepted
 /// with 2xx, else `None`. Never fails the audit on network errors.
-pub fn probe_untrusted_origin(url: &str) -> Option<u16> {
+pub fn probe_untrusted_origin(
+    url: &str,
+    protocol_version: &str,
+    options: &HttpOptions,
+) -> Option<u16> {
     let parsed = parse_url(url).ok()?;
-    let pinned = resolve_and_pin_http_target(&parsed).ok()?;
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .resolver(pinned)
-        .timeout_connect(Duration::from_secs(3))
-        .timeout_read(Duration::from_secs(5))
-        .timeout(Duration::from_secs(8))
-        .build();
+    let proxy = options.effective_proxy(&parsed).ok()?;
+    let pinned = resolve_and_pin_http_target(&parsed, proxy.as_deref()).ok()?;
+    let agent = apply_http_options(
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .resolver(pinned)
+            .timeout_connect(Duration::from_secs(3))
+            .timeout_read(Duration::from_secs(5))
+            .timeout(Duration::from_secs(8)),
+        options,
+        proxy.as_deref(),
+    )
+    .ok()?
+    .build();
     let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#;
     match agent
         .post(url)
         .set("Accept", "application/json, text/event-stream")
         .set("Content-Type", "application/json")
+        // SLK-05a: the probe is an HTTP request like any other; without
+        // the version header a strict server could reject it for the
+        // wrong reason and mask an Origin acceptance. It runs after
+        // initialize, so it carries the NEGOTIATED version (verifier
+        // Fase 3: requested version here broke N/N=negotiated on
+        // downgrade).
+        .set(MCP_PROTOCOL_VERSION_HEADER, protocol_version)
         .set("Origin", "https://untrusted.invalid")
         .send_string(ping)
     {
@@ -1135,6 +2038,7 @@ pub fn probe_untrusted_origin(url: &str) -> Option<u16> {
         Err(ureq::Error::Status(404 | 405, _)) => match agent
             .get(url)
             .set("Accept", "text/event-stream")
+            .set(MCP_PROTOCOL_VERSION_HEADER, protocol_version)
             .set("Origin", "https://untrusted.invalid")
             .call()
         {
@@ -1250,10 +2154,16 @@ pub struct HttpTransport {
     post_agent: ureq::Agent,
     sse_agent: ureq::Agent,
     pinned: PinnedResolver,
+    options: HttpOptions,
+    proxy: Option<String>,
     read_timeout: Duration,
     url: String,
     headers: Vec<RedactedHeader>,
     session_id: Option<String>,
+    /// Revision sent as `MCP-Protocol-Version` (SLK-05a): the requested
+    /// revision until `initialize` negotiates, then the negotiated one
+    /// (set via [`McpTransport::set_protocol_version`]).
+    protocol_version: String,
     /// `None` until the first request decides the flavour.
     flavour: Option<HttpFlavour>,
 }
@@ -1274,9 +2184,19 @@ impl HttpTransport {
         headers: &[RedactedHeader],
         read_timeout: Duration,
     ) -> Result<Self, TransportError> {
+        Self::with_options(url, headers, read_timeout, HttpOptions::default())
+    }
+
+    pub fn with_options(
+        url: String,
+        headers: &[RedactedHeader],
+        read_timeout: Duration,
+        options: HttpOptions,
+    ) -> Result<Self, TransportError> {
         let parsed = parse_url(&url)?;
-        let pinned = resolve_and_pin_http_target(&parsed)?;
-        Self::with_pinned_timeout(url, headers, read_timeout, pinned)
+        let proxy = options.effective_proxy(&parsed)?;
+        let pinned = resolve_and_pin_http_target(&parsed, proxy.as_deref())?;
+        Self::with_pinned_timeout(url, headers, read_timeout, pinned, options, proxy)
     }
 
     pub(crate) fn with_pinned_timeout(
@@ -1284,15 +2204,20 @@ impl HttpTransport {
         headers: &[RedactedHeader],
         read_timeout: Duration,
         pinned: PinnedResolver,
+        options: HttpOptions,
+        proxy: Option<String>,
     ) -> Result<Self, TransportError> {
         Ok(Self {
-            post_agent: build_post_agent(read_timeout, pinned.clone()),
-            sse_agent: build_sse_agent(read_timeout, pinned.clone()),
+            post_agent: build_post_agent(read_timeout, pinned.clone(), &options, proxy.as_deref())?,
+            sse_agent: build_sse_agent(read_timeout, pinned.clone(), &options, proxy.as_deref())?,
             pinned,
+            options,
+            proxy,
             read_timeout,
             url,
             headers: headers.to_vec(),
             session_id: None,
+            protocol_version: MCP_PROTOCOL_VERSION_REQUESTED.to_string(),
             flavour: None,
         })
     }
@@ -1310,6 +2235,7 @@ impl HttpTransport {
             &self.url,
             &self.headers,
             self.session_id.as_deref(),
+            &self.protocol_version,
             request_json,
         )?;
         let status = response.status();
@@ -1398,7 +2324,7 @@ impl HttpTransport {
             .sse_agent
             .get(&self.url)
             .set("Accept", "text/event-stream");
-        let request = apply_headers(request, &self.headers, None);
+        let request = apply_headers(request, &self.headers, None, &self.protocol_version);
         let response = request.call().map_err(|e| ureq_err("GET SSE stream", e))?;
         let status = response.status();
         if status != 200 {
@@ -1462,6 +2388,7 @@ impl HttpTransport {
             endpoint,
             &self.headers,
             None,
+            &self.protocol_version,
             request_json,
         )?;
         let status = response.status();
@@ -1545,6 +2472,7 @@ impl McpTransport for HttpTransport {
                     &self.url,
                     &self.headers,
                     self.session_id.as_deref(),
+                    &self.protocol_version,
                     notification_json,
                 )?;
                 let status = response.status();
@@ -1565,6 +2493,7 @@ impl McpTransport for HttpTransport {
                     &endpoint,
                     &self.headers,
                     None,
+                    &self.protocol_version,
                     notification_json,
                 );
                 self.flavour = Some(HttpFlavour::Legacy { endpoint, sse });
@@ -1593,14 +2522,32 @@ impl McpTransport for HttpTransport {
             (&self.flavour, self.session_id.clone())
         {
             let close_timeout = self.read_timeout.min(Duration::from_secs(2));
-            let close_agent = build_post_agent(close_timeout, self.pinned.clone());
+            let Ok(close_agent) = build_post_agent(
+                close_timeout,
+                self.pinned.clone(),
+                &self.options,
+                self.proxy.as_deref(),
+            ) else {
+                self.flavour = None;
+                return;
+            };
             let request = close_agent
                 .delete(&self.url)
                 .set("Mcp-Session-Id", &session);
-            let request = apply_headers(request, &self.headers, None);
+            let request = apply_headers(request, &self.headers, None, &self.protocol_version);
             let _ = request.call();
         }
         self.flavour = None;
+    }
+
+    fn set_protocol_version(&mut self, version: &str) {
+        // Defense in depth (SLK-05a): the client already enforced the
+        // allowlist, but the header value is never taken on trust — a
+        // version outside the allowlist leaves the requested revision
+        // in place instead of being echoed to the server.
+        if MCP_PROTOCOL_VERSIONS.contains(&version) {
+            self.protocol_version = version.to_string();
+        }
     }
 }
 
@@ -1610,6 +2557,31 @@ mod tests {
 
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn slk05a_apply_headers_sets_negotiated_version_and_drops_user_override() {
+        // User tries to override the protocol version (both casings)
+        // plus one ordinary header that must pass through.
+        std::env::set_var("SLK05_UNIT_EVIL_VERSION", "2099-01-01");
+        std::env::set_var("SLK05_UNIT_API_KEY", "unit-key");
+        let headers = vec![
+            RedactedHeader::from_env("MCP-Protocol-Version=SLK05_UNIT_EVIL_VERSION").unwrap(),
+            RedactedHeader::from_env("mcp-protocol-version=SLK05_UNIT_EVIL_VERSION").unwrap(),
+            RedactedHeader::from_env("X-Api-Key=SLK05_UNIT_API_KEY").unwrap(),
+        ];
+        std::env::remove_var("SLK05_UNIT_EVIL_VERSION");
+        std::env::remove_var("SLK05_UNIT_API_KEY");
+        let agent = ureq::AgentBuilder::new().build();
+        let request = apply_headers(
+            agent.post("http://127.0.0.1:9/mcp"),
+            &headers,
+            Some("session-1"),
+            "2025-11-25",
+        );
+        assert_eq!(request.header("mcp-protocol-version"), Some("2025-11-25"));
+        assert_eq!(request.header("x-api-key"), Some("unit-key"));
+        assert_eq!(request.header("mcp-session-id"), Some("session-1"));
+    }
 
     #[test]
     fn sse_parser_joins_data_lines_and_skips_comments() {
@@ -1669,7 +2641,7 @@ mod tests {
     fn v14_pinned_resolver_blocks_dns_rebinding_and_unexpected_targets() {
         use ureq::Resolver as _;
         let literal = parse_url("http://127.0.0.1:8080/mcp").unwrap();
-        let pinned = resolve_and_pin_http_target(&literal).unwrap();
+        let pinned = resolve_and_pin_http_target(&literal, None).unwrap();
         let ok_addrs = pinned.resolve("127.0.0.1:8080").unwrap();
         assert_eq!(ok_addrs.len(), 1);
         assert_eq!(ok_addrs[0].port(), 8080);
@@ -1809,6 +2781,90 @@ mod tests {
         truncate_utf8_cap(&mut buf, STDERR_CAP_BYTES);
         assert_eq!(buf.len(), STDERR_CAP_BYTES - 1);
         assert!(buf.chars().all(|c| c == 'a'));
+    }
+
+    #[test]
+    fn slk02_child_env_is_minimal_and_releases_are_explicit() {
+        let workdir = Path::new("/tmp/selektron-server-test");
+        let parent = |name: &str| match name {
+            "PATH" => Some(OsString::from("/usr/bin")),
+            "LANG" => Some(OsString::from("C.UTF-8")),
+            "SELEKTRON_SENTINEL" => Some(OsString::from("secret")),
+            "HOME" => Some(OsString::from("operator-home")),
+            "RELEASED" => Some(OsString::from("yes")),
+            _ => None,
+        };
+        let env = build_child_env(workdir, &[], parent).unwrap();
+        let keys: Vec<&str> = env.iter().map(|(k, _)| k.to_str().unwrap()).collect();
+        assert_eq!(keys, ["PATH", "LANG", "HOME", "TMPDIR", "PWD"]);
+        let get = |k: &str| {
+            env.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.to_str().unwrap())
+        };
+        assert_eq!(get("HOME"), Some("/tmp/selektron-server-test"));
+        assert_eq!(get("TMPDIR"), Some("/tmp/selektron-server-test"));
+        assert_eq!(get("SELEKTRON_SENTINEL"), None);
+
+        let env = build_child_env(workdir, &["RELEASED".to_string()], parent).unwrap();
+        assert!(env.iter().any(|(k, v)| k == "RELEASED" && v == "yes"));
+        // Unset or invalid releases fail closed.
+        assert!(build_child_env(workdir, &["MISSING".to_string()], parent).is_err());
+        assert!(build_child_env(workdir, &["BAD-NAME".to_string()], parent).is_err());
+        assert!(is_valid_env_name("_A1"));
+        assert!(!is_valid_env_name("1A"));
+        assert!(!is_valid_env_name(""));
+    }
+
+    /// SLK-02 timeout path: a hanging server that spawned a grandchild
+    /// loses the whole process group when the request times out.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn slk02_timeout_kills_whole_process_group() {
+        let dir =
+            std::env::temp_dir().join(format!("selektron-slk02-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let mock = dir.join("hang_mock.py");
+        std::fs::write(
+            &mock,
+            format!(
+                "import subprocess, time\n\
+                 g = subprocess.Popen(['sleep', '25'])\n\
+                 open({pid_file:?}, 'w').write(str(g.pid))\n\
+                 time.sleep(25)\n",
+                pid_file = pid_file.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let mut transport = StdioTransport::new_with_timeout(
+            &["python3".to_string(), mock.to_str().unwrap().to_string()],
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        let err = transport.request(1, request).unwrap_err();
+        assert!(
+            matches!(err, TransportError::Io(ref m) if m.contains("timed out")),
+            "expected timeout, got {err:?}"
+        );
+        let grandchild: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // KILL/TERM delivery is asynchronous; poll briefly for disappearance.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while process_group_exists(transport.child.id()) || proc_pgrp(grandchild).is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "grandchild {grandchild} survived timeout"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1980,5 +3036,337 @@ mod tests {
         let _ = h3.join();
         drop(h1);
         drop(h2);
+    }
+
+    #[test]
+    fn slk18_proxy_from_env_scheme_no_proxy_and_fail_closed() {
+        let target = parse_url("https://mcp.corp.example:8443/mcp").unwrap();
+        let env = |pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            move |name: &str| map.get(name).cloned()
+        };
+        // HTTPS_PROXY wins for https; HTTP_PROXY alone does not apply.
+        assert_eq!(
+            proxy_from_env(&target, env(&[("HTTPS_PROXY", "http://proxy.corp:8080")]))
+                .unwrap()
+                .as_deref(),
+            Some("http://proxy.corp:8080")
+        );
+        assert_eq!(
+            proxy_from_env(&target, env(&[("HTTP_PROXY", "http://proxy.corp:8080")])).unwrap(),
+            None
+        );
+        assert_eq!(
+            proxy_from_env(&target, env(&[("all_proxy", "http://proxy.corp:3128")]))
+                .unwrap()
+                .as_deref(),
+            Some("http://proxy.corp:3128")
+        );
+        // NO_PROXY: suffix, exact, wildcard, port-qualified.
+        for no_proxy in [
+            "corp.example",
+            ".corp.example",
+            "*",
+            "mcp.corp.example:8443",
+        ] {
+            assert_eq!(
+                proxy_from_env(
+                    &target,
+                    env(&[
+                        ("HTTPS_PROXY", "http://proxy.corp:8080"),
+                        ("NO_PROXY", no_proxy),
+                    ])
+                )
+                .unwrap(),
+                None,
+                "NO_PROXY={no_proxy} must bypass"
+            );
+        }
+        assert!(proxy_from_env(
+            &target,
+            env(&[
+                ("HTTPS_PROXY", "http://proxy.corp:8080"),
+                ("NO_PROXY", "mcp.corp.example:9999"),
+            ])
+        )
+        .unwrap()
+        .is_some());
+        // Invalid / unsupported proxy fails closed, never direct.
+        assert!(
+            proxy_from_env(&target, env(&[("HTTPS_PROXY", "socks5://proxy.corp:1080")])).is_err()
+        );
+        assert!(validate_proxy_url("http://").is_err());
+    }
+
+    #[test]
+    fn slk18_requests_pass_through_local_proxy() {
+        // Local proxy double: logs the request line, answers as the MCP
+        // server would. Target host does not resolve locally — with a
+        // proxy, resolution is the proxy's job (SLK-18 trust boundary).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel::<String>();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let options = HttpOptions {
+            cacert: None,
+            proxy: Some(format!("http://{proxy_addr}")),
+            proxy_from_env: false,
+        };
+        let mut transport = HttpTransport::with_options(
+            "http://mcp.invalid:8080/mcp".to_string(),
+            &[],
+            Duration::from_secs(5),
+            options,
+        )
+        .unwrap();
+        let result = transport
+            .request(1, r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#)
+            .unwrap();
+        assert_eq!(result.get("ok"), Some(&JsonValue::Bool(true)));
+        let logged = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Absolute-URI form proves the request went to the proxy.
+        assert!(
+            logged.starts_with("POST http://mcp.invalid:8080/mcp "),
+            "proxy log: {logged:?}"
+        );
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn slk18_redirects_stay_zero_and_pinning_intact() {
+        // Control: 302 is an error, never followed.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/evil\r\nContent-Length: 0\r\n\r\n",
+                );
+            }
+        });
+        let mut transport =
+            HttpTransport::with_timeout(format!("http://{addr}/mcp"), &[], Duration::from_secs(5))
+                .unwrap();
+        assert!(transport
+            .request(1, r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#)
+            .is_err());
+        let _ = handle.join();
+
+        // Control: pinned resolver still refuses unexpected netlocs.
+        let pinned = PinnedResolver {
+            expected_netloc: "127.0.0.1:8443".to_string(),
+            addrs: vec!["127.0.0.1:8443".parse().unwrap()],
+        };
+        use ureq::Resolver as _;
+        assert!(pinned.resolve("127.0.0.1:8443").is_ok());
+        assert!(pinned.resolve("evil.example:443").is_err());
+    }
+
+    fn pem_blocks(path: &Path, label: &str) -> Vec<Vec<u8>> {
+        use base64::Engine as _;
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut out = Vec::new();
+        let mut block = String::new();
+        let mut inside = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line == format!("-----BEGIN {label}-----") {
+                inside = true;
+                block.clear();
+            } else if line == format!("-----END {label}-----") && inside {
+                inside = false;
+                out.push(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(&block)
+                        .unwrap(),
+                );
+            } else if inside {
+                block.push_str(line);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn slk18_cacert_connects_to_own_ca_and_rejects_without() {
+        // Mock HTTPS with a locally generated CA (openssl CLI; declared
+        // environment dependency of this test).
+        let dir = std::env::temp_dir().join(format!("selektron-slk18-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("openssl")
+                .args(args)
+                .current_dir(&dir)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("openssl CLI required for SLK-18 mock HTTPS test");
+            assert!(status.success(), "openssl {args:?} failed");
+        };
+        run(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.pem",
+            "-days",
+            "2",
+            "-nodes",
+            "-subj",
+            "/CN=selektron-slk18-ca",
+        ]);
+        run(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            "srv.key",
+            "-out",
+            "srv.csr",
+            "-nodes",
+            "-subj",
+            "/CN=127.0.0.1",
+        ]);
+        std::fs::write(dir.join("ext.cnf"), "subjectAltName=IP:127.0.0.1\n").unwrap();
+        run(&[
+            "x509",
+            "-req",
+            "-in",
+            "srv.csr",
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-out",
+            "srv.pem",
+            "-days",
+            "2",
+            "-extfile",
+            "ext.cnf",
+        ]);
+
+        let certs: Vec<rustls_pki_types::CertificateDer<'static>> =
+            pem_blocks(&dir.join("srv.pem"), "CERTIFICATE")
+                .into_iter()
+                .map(rustls_pki_types::CertificateDer::from)
+                .collect();
+        let key = rustls_pki_types::PrivateKeyDer::Pkcs8(
+            pem_blocks(&dir.join("srv.key"), "PRIVATE KEY")
+                .into_iter()
+                .next()
+                .unwrap()
+                .into(),
+        );
+        #[allow(deprecated)] // ring provider, as in tls_config_with_cacert
+        let server_config = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::ring::default_provider().into(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_config = Arc::new(server_config);
+        // Two connections: one rejected (no --cacert), one accepted.
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut tcp, _)) = listener.accept() else {
+                    return;
+                };
+                let Ok(mut conn) = rustls::ServerConnection::new(server_config.clone()) else {
+                    continue;
+                };
+                if conn.complete_io(&mut tcp).is_err() {
+                    continue; // client rejected our CA: expected control
+                }
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                {
+                    let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+                    let mut req_buf = Vec::with_capacity(512);
+                    let mut chunk = [0u8; 512];
+                    while let Ok(n) = stream.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            if req_buf.len() >= pos + 4 + 2 {
+                                break;
+                            }
+                        }
+                        if req_buf.len() >= 4096 {
+                            break;
+                        }
+                    }
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                    let _ = stream.flush();
+                }
+                conn.send_close_notify();
+                let _ = conn.complete_io(&mut tcp);
+            }
+        });
+
+        let pinned = PinnedResolver {
+            expected_netloc: addr.to_string(),
+            addrs: vec![addr],
+        };
+        let url = format!("https://{addr}/mcp");
+
+        // Control: without --cacert the own-CA certificate is rejected.
+        let agent = build_post_agent(
+            Duration::from_secs(5),
+            pinned.clone(),
+            &HttpOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            agent.post(&url).send_string("{}").is_err(),
+            "own-CA cert must be rejected without --cacert"
+        );
+
+        // Acceptance: with --cacert the same mock connects.
+        let options = HttpOptions {
+            cacert: Some(dir.join("ca.pem")),
+            proxy: None,
+            proxy_from_env: false,
+        };
+        let agent = build_post_agent(Duration::from_secs(5), pinned, &options, None).unwrap();
+        let resp = agent.post(&url).send_string("{}").unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // Fail-closed config: unreadable / empty --cacert is an error.
+        assert!(tls_config_with_cacert(&dir.join("missing.pem")).is_err());
+        std::fs::write(dir.join("empty.pem"), "not a pem\n").unwrap();
+        assert!(tls_config_with_cacert(&dir.join("empty.pem")).is_err());
+
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

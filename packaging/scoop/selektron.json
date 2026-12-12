@@ -1,0 +1,27 @@
+{
+  "architecture": {
+    "64bit": {
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "url": "https://github.com/sektronium/selektron/releases/download/v0.1.1/selektron-x86_64-pc-windows-msvc.zip"
+    }
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/sektronium/selektron/releases/download/v$version/selektron-x86_64-pc-windows-msvc.zip"
+      }
+    },
+    "hash": {
+      "regex": "$sha256\\s+selektron-x86_64-pc-windows-msvc\\.zip",
+      "url": "https://github.com/sektronium/selektron/releases/download/v$version/SHA256SUMS.txt"
+    }
+  },
+  "bin": "selektron.exe",
+  "checkver": {
+    "github": "https://github.com/sektronium/selektron"
+  },
+  "description": "Deterministic MCP audit, policy containment, and SSRF protection (single static Rust binary). PLACEHOLDER: all-zero hash and Windows asset not yet published \u2014 do not install.",
+  "homepage": "https://github.com/sektronium/selektron",
+  "license": "Apache-2.0",
+  "version": "0.1.1"
+}

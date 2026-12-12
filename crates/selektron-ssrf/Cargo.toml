@@ -6,7 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Deterministic IANA special-purpose IPv4/IPv6 classification (no_std, zero dependencies)"
+description = "Deterministic IANA special-purpose IPv4/IPv6 classification (no_std; re-exports netlatch-ip, ECO-01)"
+keywords = ["ssrf", "ip", "cidr", "no-std", "security"]
+categories = ["network-programming", "no-std"]
+readme = "../../README.md"
 
 [lints]
 workspace = true
+
+[dependencies]
+# ECO-01: single source for IP/CIDR classification — this crate is a thin
+# re-export so existing `selektron_ssrf::` paths keep working. netlatch-ip
+# is itself #![no_std] with zero dependencies, so the no_std property of
+# this crate is preserved. Path-only inside the sandbox.
+netlatch-ip = { git = "https://github.com/sektronium/netlatch", tag = "v0.1.1" }

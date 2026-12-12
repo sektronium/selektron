@@ -91,3 +91,56 @@ jobs:
           toolchain: "1.100.1"
       - run: cargo run --release --bin selektron -- hygiene
       - run: python3 scripts/generate_sbom.py Cargo.lock /tmp/selektron-sbom.cdx.json
+
+  # --- SLK-15/CI-01 gates (added Fase 5) -----------------------------------
+  # Tool versions are pinned below. These jobs are PREPARED, not yet proven
+  # on a GitHub runner: the first push that runs them is the proof. Do not
+  # cite them as executed evidence until a green run exists.
+
+  cargo-deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.1"
+      - run: cargo install --locked --version 0.22.3 cargo-deny
+      - run: cargo deny check
+
+  miri:
+    name: miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "nightly-2026-12-01"
+          components: miri
+      - run: cargo +nightly-2026-12-01 miri test -p selektron-ssrf -p selektron-core --lib
+
+  cargo-fuzz:
+    name: cargo-fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [fuzz_parse_strict, fuzz_evaluate_json, fuzz_canonicalize, fuzz_ssrf, fuzz_redact_secrets, fuzz_audit_markers, fuzz_path_traversal, fuzz_differential_serde]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "nightly-2026-12-01"
+      - run: cargo install --locked --version 0.13.2 cargo-fuzz
+      # Short run over the versioned seed corpus (fuzz/corpus/<target>/).
+      - run: cargo +nightly-2026-12-01 fuzz run ${{ matrix.target }} -- -max_total_time=30
+
+  # N/A here, by design (not silently missing):
+  # - kani: no harness lives in this repo; the IP-classification harnesses
+  #   live in netlatch-ip (ECO-01 single source) and run in netlatch's CI.
+  # - semver-checks: all 3 workspace crates are publish = false.
+  # - matrices (371): harness is external/not versioned in this repo;
+  #   no job until it is committed here (open item, SLK-15).

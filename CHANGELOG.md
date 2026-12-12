@@ -5,7 +5,87 @@ All notable changes to selektron will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] — Unpublished Consolidated Candidate (2026-12-12)
+
+Consolidates the post-Phase-7 hardened core architecture with the Rodadas 2-7
+security, usability, and ecosystem increments under `#![forbid(unsafe_code)]`
+across 100% of crates. Published release `v0.1.0` (`40494e9`) is unchanged.
+
+### Security & Hardening
+
+- **Zero `unsafe` preserved (`#![forbid(unsafe_code)]`):** restored across all
+  core crates (`selektron-ssrf`, `selektron-core`, `selektron-cli`), sibling
+  `latch` crates, and `experimental/selektron-extmcp`.
+- **Stdio server isolation (`SLK-02`):** `intake`, `audit`, `wrap`, and
+  `--mcp-config` stdio entries spawn isolated with `env_clear()`, a private
+  `0700` temporary workdir, explicit `--server-env` allowlisting (blocking
+  overlap with `--header-env`), and verified `-PGID` process-group termination.
+- **SSRF octal/decimal differential & redundant leading zeros (Rodadas 3 & 7):**
+  added `parse_ipv4_decimal` in `netlatch-ip` (re-exported by `selektron-ssrf`)
+  and dual octal/decimal fail-closed classification in
+  `classify_ip_or_cidr_lenient`, `check_url_ssrf`, and wildcard-DNS subdomain
+  checks (`010.0.0.1`, `0025177524776`, `002852039166`, `0025177524776.nip.io`,
+  and overflow fail-closed on `0177254200376`).
+- **Secret-key classifier & provider token redaction (Rodadas 4-7):**
+  integrated token/suffix/pair/triple `is_secret_key` (Kaggle seed 5506
+  evasions, PT-BR terms, zero FPs on benign controls) into `audit_resource_key`
+  and expanded `redact_secrets` + `SECRET_SCAN_LUT` with `GOCSPX-`, `LTAI`,
+  `fw_`, `gsk_`, `lin_api_`, `ntn_`, `pplx-`, `re_`, `sbp_`, and `xai-`.
+- **Structural tool-poisoning conjunction across `description` & `inputSchema`:**
+  added `poisoning_structure_rules` (EN+PT, 29/30 authorial corpus, 0 FP,
+  declared 0/10 euphemistic holdout ceiling) wired into `audit_tool_description`,
+  `audit_tool_schema`, and `selektron serve`.
+- **JSON Schema `$ref` resolution & fail-closed audit caps (Rodadas 5-6):**
+  `audit` resolves local `$ref`/`$defs`/`definitions`, `items[0]`, and
+  `allOf`/`anyOf`/`oneOf`, and emits a High `selektron/audit-finding` whenever
+  an external/dangling/non-string `$ref`, depth cap (`16`), or node budget
+  (`4096`) prevents probing.
+- **Expanded path/URL field aliases (Rodadas 3-6):** `is_path_field_name` and
+  `is_url_field_name` cover `dirname`/`dirnames`/`folder_name`/`parentdirs`/
+  `output_dir`/`input_file` and `webhook`/`callback`/`href`/`downloadurls`/
+  `api_endpoints` while preserving benign exclusions (`targets`, `empath`, `curl`).
+- **No-echo invalid `ssrf` CLI:** `selektron ssrf` never echoes malformed input
+  on stderr (exit 4), preventing secret leakage from mistyped credentials.
+- **Deterministic TLS test fix:** eliminated TCP RST race in `slk18_cacert`
+  mock server by draining the full POST body and sending TLS `close_notify`.
+
+### Added
+
+- `selektron serve` — pure local MCP server over stdio (`ssrf_classify`,
+  `scan_tool_description`, `evaluate_policy`) with strict JSON (`-32700`),
+  batch rejection (`-32600`), exact 4 MiB frame cap, and MCP up to `2025-11-25`.
+- `selektron client-config` — paste-ready config snippet generator for Claude
+  Desktop/Code, Cursor, VS Code, Windsurf, Zed, and Gemini CLI.
+- `intake`/`audit --mcp-config <file> [--config-server <name>]` — JSONC and
+  Codex TOML client-config loader (including quoted dotted TOML server names,
+  strict duplicate-key rejection, warnings for ignored fields, SLK-02 isolation).
+- `intake --write-starter-policy <path> [--starter-path-prefix <dir>]` —
+  refuses overwrite; infers directory prefixes or confines to `/tmp/` with warning.
+- `audit --dry-run` (explicit alias for passive default, conflicts with
+  `--probe-tool`), `--junit <path>`, `--codequality <path>`, and
+  `--request-timeout-ms <ms>` on `intake` and `audit`.
+- Ergonomic `--server-command` preprocessing (`npx -y ...`, quoted form, and
+  `-- <cmd>`) without invoking any shell.
+- Staged ecosystem artifacts (`examples/clients/`, `packaging/`, `integrations/`)
+  and updated technical/scientific/business documentation (`docs/EXECUTIVE_BRIEF.md`,
+  `docs/PHILOSOPHY.md`, `docs/INTEGRATIONS.md`).
+- Experimental crate `selektron-extmcp` (`0.1.1-experimental.0`, `publish = false`)
+  segregated outside `selektron/` in `experimental/selektron-extmcp/`.
+
 ## [Unreleased]
+
+### Sandbox corrections (2026-12-11, unpublished)
+
+- Local sandbox tree only — not committed, pushed, or published; the
+  published `v0.1.0` binary was built from tag commit `40494e9` and does not
+  contain these changes. Passive-by-default audit (probe denials are policy
+  self-test notes, not server findings), audited-server isolation
+  (cleared env, private temp cwd, process-group termination; not a sandbox),
+  manifest schema v2, MCP `2025-11-25` (`2026-07-28` not supported, open),
+  fail-closed policy default, single-source `jsonlatch`/`netlatch-ip`
+  dependencies, and a docs pass (scoped Kani/no_std claims, CWE coverage
+  matrix rename, threat-model entries TM-13–TM-15, SSDF PW.7/RV.1 regraded
+  Partial). Action/CI paths are not proven on a GitHub runner.
 
 ### Changed
 
@@ -236,7 +316,7 @@ proprietary taxonomy.
   (`W2-M-2`), `AGE-SECRET-KEY-1` (`W2-M-4`), `PGP PRIVATE KEY BLOCK` (`W2-L-1`),
   full SendGrid `SG.` key (`W2-L-2`), Cyrillic/Turkish/Greek homoglyph folding
   in instruction markers (`W5-E`), exact `JsonValue::BigInt` beyond 2^53
-  (`W5-B`), ECMAScript exact round-half-to-even `format_es6_number` (`W2-LOW-2`),
+  (`W5-B`, internal label for preserving big-integer literals verbatim in pin digests), ECMAScript exact round-half-to-even `format_es6_number` (`W2-LOW-2`),
   16-round `path_traversal_reason` (`W2-LOW-3`), `W1-LOW-3` `extract_host`
   hardening (`file:`+port, `[v7.abc]`, opaque schemes, U+2024), `intersect_allow`
   raw-vs-pin matching (`W2-L-5`), `Manifest::check_self_consistency` (`W4-MED-1`,
@@ -274,7 +354,7 @@ proprietary taxonomy.
   bypasses with zero-alloc key matching, cover `.`/`:`/`/`/space separators on
   `AKIA`/`ASIA` (`F-V4-4`), add singular `"instruction"` + ZWSP/fullwidth
   normalization in `F-W1-3`, implement owner-approved Option B fail-closed URL
-  syntax validation (`FAILOPEN-INVALID`, Item 23e, `_` permitted), optimize
+  syntax validation (`FAILOPEN-INVALID`, strict host-syntax rule, `_` permitted), optimize
   `redact_secrets` for the `<= 2 ms` 100 KiB gate + add `G2` to
   `benches/run_perf_gates.sh`, and add full 63-case JSON + 45-case transport
   fault-injection regression suites.

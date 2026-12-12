@@ -1,16 +1,28 @@
-//! `selektron audit`: run probes against a server, mediated by the policy
-//! engine, with re-pinning before and after every tool call.
+//! `selektron audit`: evaluate probes against the policy engine, with
+//! re-pinning before every probe and after every sent tool call.
 //!
 //! Writes `decisions.jsonl`, `findings.json`, `report.md` and
-//! `results.sarif` in `--out`. Exit codes: 0 approved, 1 finding at/above
-//! `--fail-on`, 2 drift, 3 transport / protocol, 4 config / schema.
+//! `results.sarif` in `--out`. Exit codes: 0 approved, 1 server finding
+//! at/above `--fail-on`, 2 drift, 3 transport / protocol, 4 config /
+//! schema.
 //!
-//! Probe order per tool is deliberate: the benign call first, then the
-//! violating calls (which the engine denies, so they are never sent), then
-//! the reserved-key smuggling probe (allowed, so it is sent). That gives
-//! the audit two sent calls per tool, which is what makes a rug pull
-//! visible: a server that mutates its tool definition on the second call
-//! to that tool is caught by the re-pin after that call.
+//! The audit is passive by default (SLK-03): no `tools/call` is sent.
+//! Every probe — benign, violating, reserved-key smuggling — is evaluated
+//! only in the local policy engine and recorded in `decisions.jsonl`.
+//! Active probing requires an explicit per-tool opt-in
+//! (`--probe-tool <name>`, repeatable) and even then sends at most the
+//! single benign call for that tool, never an exploit probe, and never
+//! to a tool advertising `destructiveHint: true`. The re-pin after that
+//! one sent call is what catches a call-triggered rug pull; a passive
+//! audit still re-pins via `tools/list` before every probe evaluation,
+//! so a definition that mutates mid-audit is caught either way.
+//!
+//! Probe outcomes are policy self-test notes, not server findings
+//! (SLK-04): a denied exploit probe is the policy working as configured.
+//! They are reported at SARIF `note` level under
+//! `selektron/policy-self-test` and never affect `--fail-on`. Exit 1 is
+//! reserved for findings attributable to the server (tool poisoning,
+//! drift, observed behaviour); drift exits 2.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -20,19 +32,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use selektron_core::{
-    audit_resource_key, audit_tool_description, audit_tool_schema, decision_to_finding,
-    findings_to_sarif, is_path_field_name, is_url_field_name, path_has_prefix,
+    audit_resource_key, audit_tool_description, audit_tool_schema, audit_tool_shadowing,
+    decision_to_finding, findings_to_sarif, is_path_field_name, is_url_field_name, path_has_prefix,
     pick_non_matching_regex_probe, redact_secrets, redact_tool_name, sanitize_markdown,
     sarif_to_json, verify_policy_digest, CompiledPolicy, Decision, DenyKind, Finding, JsonValue,
     Location, Manifest, ManifestIndex, PinResult, Policy, Severity, ToolDefinition, ToolRule,
-    MAX_SELECTOR_INDEX, RULE_AUDIT_FINDING, RULE_INTAKE_ERROR, RULE_TOOL_DRIFT,
+    MAX_SELECTOR_INDEX, RULE_AUDIT_FINDING, RULE_INTAKE_ERROR, RULE_POLICY_SELF_TEST,
+    RULE_TOOL_DRIFT,
 };
 
-use crate::client::{AuditListOutcome, McpClient};
+use crate::client::{AuditListOutcome, ClientInfo, McpClient, ToolHints};
 use crate::errors::CliError;
 use crate::headers::RedactedHeader;
-use crate::intake::{read_file, stage_temp_file};
-use crate::transport::{connect, probe_untrusted_origin, ServerSource};
+use crate::intake::{create_temp_exclusive, read_file, stage_temp_file, sync_parent_dir};
+use crate::transport::{connect_with_timeout, probe_untrusted_origin, ServerSource};
 
 /// The `--fail-on` threshold. `error` and `high` both mean "High findings
 /// fail the run" (SARIF level `error` is High); `never` never fails on
@@ -271,6 +284,52 @@ impl Drop for OutputDirLock {
     }
 }
 
+/// PERF-04 / W4-LOW-2 (R1): sweep orphaned temp files left in `--out`
+/// by a killed run (`kill -9`, SIGXFSZ): `.decisions.jsonl.stream.*`
+/// and `.*.tmp.*` whose embedded pid is not this process and is dead
+/// (Linux `/proc/<pid>`), or — where pid liveness cannot be checked —
+/// older than one hour. Live processes' temps and unparseable names
+/// are never touched. Best-effort: returns how many files were removed.
+/// Called from `write_outputs` under the output-dir lock; the pid check
+/// is what protects a concurrent audit still streaming decisions.
+fn sweep_orphan_temps(out_dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(out_dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let pid_part = if let Some(rest) = name.strip_prefix(".decisions.jsonl.stream.") {
+            rest.split('.').next()
+        } else if name.starts_with('.') && name.contains(".tmp.") {
+            name.rsplit(".tmp.")
+                .next()
+                .and_then(|r| r.split('.').next())
+        } else {
+            None
+        };
+        let Some(pid) = pid_part.and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == 0 || pid == std::process::id() {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        let dead = !Path::new(&format!("/proc/{pid}")).exists();
+        #[cfg(not(target_os = "linux"))]
+        let dead = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+        if dead && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Remove stale audit output files when a run fails at config load before
 /// `outputs_ready` (W3-LOW-1).
 fn clear_stale_outputs(out_dir: &str) {
@@ -309,6 +368,7 @@ struct AuditState {
     drift_tools: HashSet<String>,
     unpinned_tools: Vec<String>,
     policy_is_permissive_empty: bool,
+    policy_is_unconfigured_deny_all: bool,
     manifest_text: String,
     policy_text: String,
     manifest_line_index: HashMap<String, u32>,
@@ -320,6 +380,13 @@ struct AuditState {
     /// Set once policy + manifest are loaded; only then is it meaningful
     /// to write partial outputs after a transport failure.
     outputs_ready: bool,
+    /// Tools the operator explicitly opted in to active probing for
+    /// (`--probe-tool`, SLK-03). Empty = fully passive audit.
+    probe_tools: HashSet<String>,
+    /// Optional JUnit XML output path (`--junit`).
+    junit_path: Option<String>,
+    /// Optional GitLab Code Quality JSON output path (`--codequality`).
+    codequality_path: Option<String>,
 }
 
 impl Drop for AuditState {
@@ -368,13 +435,32 @@ impl AuditState {
             let out = Path::new(&self.out_dir);
             std::fs::create_dir_all(out)
                 .map_err(|e| CliError::config(format!("creating decisions dir {out:?}: {e}")))?;
-            let seq = DECISIONS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = out.join(format!(
-                ".decisions.jsonl.stream.{}.{seq}",
-                std::process::id()
-            ));
-            let file = File::create(&tmp_path).map_err(|e| {
-                CliError::config(format!("creating decisions stream {tmp_path:?}: {e}"))
+            // SEC-NEW-2: O_EXCL creation, retrying past pre-planted
+            // symlinks/files and orphans instead of following them.
+            let mut created = None;
+            for _ in 0..64 {
+                let seq = DECISIONS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = out.join(format!(
+                    ".decisions.jsonl.stream.{}.{seq}",
+                    std::process::id()
+                ));
+                match create_temp_exclusive(&tmp_path) {
+                    Ok(file) => {
+                        created = Some((file, tmp_path));
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        return Err(CliError::config(format!(
+                            "creating decisions stream {tmp_path:?}: {e}"
+                        )))
+                    }
+                }
+            }
+            let (file, tmp_path) = created.ok_or_else(|| {
+                CliError::config(
+                    "creating decisions stream: 64 candidate names already exist                      (possible symlink planting)",
+                )
             })?;
             self.decisions_tmp_path = Some(tmp_path);
             self.decisions_writer = Some(BufWriter::new(file));
@@ -426,12 +512,23 @@ impl AuditState {
         });
         let out = Path::new(&self.out_dir);
         let _lock = OutputDirLock::acquire(out)?;
+        // PERF-04: clean orphans from killed runs (dead pid only).
+        let _ = sweep_orphan_temps(out);
 
         // V15.1-PERF + V15.1-REL: stage all 4 audit artifacts to sibling temp
         // files, flush, issue `sync_data()` concurrently (coalescing into a
-        // single filesystem journal group commit on Linux/ext4 and giving
-        // `decisions.jsonl` full power-loss durability too), close all handles,
-        // and atomically rename each artifact into place.
+        // single filesystem journal group commit on Linux/ext4), close all
+        // handles, and atomically rename each artifact into place.
+        // Durability (FSYNC-GAP): after the last rename, ONE `fsync` of the
+        // shared `--out` directory makes all four rename entries durable
+        // (batch semantics, not one fsync per rename). That is the whole
+        // promise: file contents are `sync_data()`-ed before their rename
+        // and the directory is `fsync`-ed after the batch, on Unix; on
+        // non-Unix the directory fsync is a no-op and rename durability
+        // rests on the filesystem journal (see `intake::sync_parent_dir`).
+        // If a rename fails mid-batch, earlier renames are already in place
+        // and no directory fsync is issued for the partial batch; the error
+        // is reported instead of success.
         struct StagedOutput {
             file: Option<File>,
             tmp: PathBuf,
@@ -561,18 +658,107 @@ impl AuditState {
                 return Err(err);
             }
         }
+        // FSYNC-GAP: one directory fsync per batch, after the last rename.
+        // All staged destinations share the same parent (`out`), so syncing
+        // the first destination's parent syncs every rename entry.
+        if let Some(first) = staged.first() {
+            sync_parent_dir(&first.dest).map_err(|e| {
+                CliError::config(format!(
+                    "syncing audit output directory {out:?}: {e} \
+                     (artifacts renamed into place, but directory fsync \
+                     failed; power-loss durability not guaranteed)"
+                ))
+            })?;
+        }
+        if let Some(junit_path) = &self.junit_path {
+            crate::intake::write_file(Path::new(junit_path), &self.junit_xml(), "JUnit report")?;
+        }
+        if let Some(codequality_path) = &self.codequality_path {
+            crate::intake::write_file(
+                Path::new(codequality_path),
+                &self.codequality_json(),
+                "code quality report",
+            )?;
+        }
         Ok(())
+    }
+
+    fn junit_xml(&self) -> String {
+        fn esc(text: &str) -> String {
+            text.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+        }
+        let server_findings: Vec<&Finding> = self
+            .findings
+            .iter()
+            .filter(|f| f.rule_id != RULE_POLICY_SELF_TEST)
+            .collect();
+        let failures = server_findings.len();
+        let tests = failures.max(1);
+        let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        xml.push_str(&format!(
+            "<testsuite name=\"selektron-audit\" tests=\"{tests}\" failures=\"{failures}\">\n"
+        ));
+        if server_findings.is_empty() {
+            xml.push_str("  <testcase classname=\"selektron\" name=\"audit\"/>\n");
+        }
+        for finding in server_findings {
+            xml.push_str(&format!(
+                "  <testcase classname=\"selektron\" name=\"{}\"><failure message=\"{}\">{}</failure></testcase>\n",
+                esc(&finding.rule_id),
+                esc(&format!("[{}] {}", finding.severity.as_str(), finding.message)),
+                esc(&finding.message),
+            ));
+        }
+        xml.push_str("</testsuite>\n");
+        xml
+    }
+
+    fn codequality_json(&self) -> String {
+        let issues: Vec<serde_json::Value> = self
+            .findings
+            .iter()
+            .filter(|f| f.rule_id != RULE_POLICY_SELF_TEST)
+            .map(|finding| {
+                let severity = match finding.severity {
+                    Severity::High => "critical",
+                    Severity::Medium => "major",
+                    Severity::Low => "minor",
+                };
+                serde_json::json!({
+                    "type": "issue",
+                    "check_name": finding.rule_id,
+                    "description": finding.message,
+                    "severity": severity,
+                    "location": {
+                        "path": finding.location.file,
+                        "lines": { "begin": finding.location.line }
+                    }
+                })
+            })
+            .collect();
+        let mut text = serde_json::to_string_pretty(&issues).unwrap_or_else(|_| "[]".to_string());
+        text.push('\n');
+        text
     }
 
     fn report_markdown(&self) -> String {
         let (mut high, mut medium, mut low) = (0, 0, 0);
+        let mut self_test_notes = 0;
         for finding in &self.findings {
+            if finding.rule_id == RULE_POLICY_SELF_TEST {
+                self_test_notes += 1;
+                continue;
+            }
             match finding.severity {
                 Severity::High => high += 1,
                 Severity::Medium => medium += 1,
                 Severity::Low => low += 1,
             }
         }
+        let server_findings = self.findings.len() - self_test_notes;
         let allowed = self.allowed_decisions;
         let denied = self.total_decisions.saturating_sub(allowed);
         let called = self.called_decisions;
@@ -580,21 +766,27 @@ impl AuditState {
         report.push_str("# selektron audit report\n\n");
         if self.policy_is_permissive_empty {
             report.push_str(
-                "> **WARNING (W4-MED-2):** permissive empty policy (no `allow_tools`, `deny_tools`, or `tool_rules` configured) — policy gates are inactive.\n\n",
+                "> **WARNING (W4-MED-2):** permissive empty policy (no `allow_tools`, `deny_tools`, or `tool_rules` configured; explicit `permissive_allow_all_tools` opt-in, SLK-10) — policy gates are inactive.\n\n",
+            );
+        }
+        if self.policy_is_unconfigured_deny_all {
+            report.push_str(
+                "> **WARNING (W4-MED-2/SLK-10):** unconfigured policy (no `allow_tools`, `deny_tools`, or `tool_rules`, and no `permissive_allow_all_tools` opt-in) — every tool is DENIED at stage 2 (fail-closed default).\n\n",
             );
         }
         report.push_str(&format!(
-            "- policy: `{}`\n- manifest: `{}`\n- probes: {} ({} allow, {} deny, {} sent to the server)\n- findings: {} ({} high, {} medium, {} low)\n- drift: {}\n",
+            "- policy: `{}`\n- manifest: `{}`\n- probes: {} ({} allow, {} deny, {} sent to the server)\n- findings: {} ({} high, {} medium, {} low)\n- policy self-test notes: {} (probe outcomes, not server findings; excluded from --fail-on)\n- drift: {}\n",
             sanitize_markdown(&self.policy_path),
             sanitize_markdown(&self.manifest_path),
             self.total_decisions,
             allowed,
             denied,
             called,
-            self.findings.len(),
+            server_findings,
             high,
             medium,
             low,
+            self_test_notes,
             if self.drift { "yes" } else { "no" },
         ));
         if !self.unpinned_tools.is_empty() {
@@ -610,13 +802,36 @@ impl AuditState {
         }
         report.push('\n');
         report.push_str("## Findings\n\n");
-        if self.findings.is_empty() {
+        if server_findings == 0 {
             report.push_str("None.\n");
         } else {
-            for finding in &self.findings {
+            for finding in self
+                .findings
+                .iter()
+                .filter(|f| f.rule_id != RULE_POLICY_SELF_TEST)
+            {
                 report.push_str(&format!(
                     "- [{}] `{}` — {} ({}:{})\n",
                     finding.severity.as_str(),
+                    sanitize_markdown(&finding.rule_id),
+                    sanitize_markdown(&finding.message),
+                    sanitize_markdown(&finding.location.file),
+                    finding.location.line,
+                ));
+            }
+        }
+        if self_test_notes > 0 {
+            report.push_str("\n## Policy self-test notes\n\n");
+            report.push_str(
+                "Outcomes of selektron's own synthetic probes against the local policy engine. Not server findings; excluded from `--fail-on`.\n\n",
+            );
+            for finding in self
+                .findings
+                .iter()
+                .filter(|f| f.rule_id == RULE_POLICY_SELF_TEST)
+            {
+                report.push_str(&format!(
+                    "- [note] `{}` — {} ({}:{})\n",
                     sanitize_markdown(&finding.rule_id),
                     sanitize_markdown(&finding.message),
                     sanitize_markdown(&finding.location.file),
@@ -653,6 +868,11 @@ pub fn run(
     fail_on: FailOn,
     headers: &[RedactedHeader],
     sarif_anchor: Option<&str>,
+    probe_tools: &[String],
+    client_info: &ClientInfo,
+    junit: Option<&str>,
+    codequality: Option<&str>,
+    timeout: std::time::Duration,
 ) -> Result<u8, CliError> {
     let anchor = match sarif_anchor {
         Some(raw) => Some(parse_sarif_anchor(raw)?),
@@ -671,6 +891,7 @@ pub fn run(
         drift_tools: HashSet::new(),
         unpinned_tools: Vec::new(),
         policy_is_permissive_empty: false,
+        policy_is_unconfigured_deny_all: false,
         manifest_text: String::new(),
         policy_text: String::new(),
         manifest_line_index: HashMap::new(),
@@ -680,6 +901,9 @@ pub fn run(
         anchor,
         out_dir: out_dir.to_string(),
         outputs_ready: false,
+        probe_tools: probe_tools.iter().cloned().collect(),
+        junit_path: junit.map(str::to_string),
+        codequality_path: codequality.map(str::to_string),
     };
     match run_inner(
         source,
@@ -687,6 +911,8 @@ pub fn run(
         policy_sha256,
         manifest_path,
         headers,
+        client_info,
+        timeout,
         &mut state,
     ) {
         Ok(()) => {
@@ -715,12 +941,15 @@ pub fn run(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_inner(
     source: &ServerSource,
     policy_path: &str,
     policy_sha256: Option<&str>,
     manifest_path: &str,
     headers: &[RedactedHeader],
+    client_info: &ClientInfo,
+    timeout: std::time::Duration,
     state: &mut AuditState,
 ) -> Result<(), CliError> {
     let policy_text = read_file(Path::new(policy_path), "policy")?;
@@ -733,7 +962,12 @@ fn run_inner(
     if policy.is_permissive_empty() {
         state.policy_is_permissive_empty = true;
         eprintln!(
-            "selektron: warning: policy {policy_path:?} configures no allow_tools, deny_tools, or tool_rules (permissive)"
+            "selektron: warning: policy {policy_path:?} configures no allow_tools, deny_tools, or tool_rules and sets permissive_allow_all_tools (permissive, SLK-10 opt-in)"
+        );
+    } else if policy.is_unconfigured_deny_all() {
+        state.policy_is_unconfigured_deny_all = true;
+        eprintln!(
+            "selektron: warning: policy {policy_path:?} configures no allow_tools, deny_tools, or tool_rules and no permissive_allow_all_tools opt-in: every tool will be DENIED (SLK-10 fail-closed default)"
         );
     }
     let manifest_text = read_file(Path::new(manifest_path), "manifest")?;
@@ -756,17 +990,35 @@ fn run_inner(
         state.push_finding(finding);
     }
 
-    let transport = connect(source, headers).map_err(CliError::from_transport)?;
-    let mut client = McpClient::new(transport);
-    let _version = client.initialize()?;
+    let transport =
+        connect_with_timeout(source, headers, timeout).map_err(CliError::from_transport)?;
+    let mut client = McpClient::with_client_info(transport, client_info.clone());
+    let negotiated_version = client.initialize()?;
     let mut listed = client.list_tools()?;
     // W4-LOW-9: sort listed tools canonically for deterministic output order.
     listed.sort_by(|a, b| a.name.cmp(&b.name));
     let resources = client.list_resources()?;
+    // SLK-06: the rest of the pinned surface (prompts, resource
+    // templates, initialize serverInfo/instructions/capabilities).
+    let prompts = client.list_prompts()?;
+    let resource_templates = client.list_resource_templates()?;
+    let server_fields = client.server_fields().clone();
+
+    // SLK-03: an opt-in naming a tool the server does not list is a
+    // config error, never a silent no-op — a typo must not turn an
+    // intended active probe into a passive audit without a signal.
+    for name in &state.probe_tools {
+        if !listed.iter().any(|t| &t.name == name) {
+            return Err(CliError::config(format!(
+                "--probe-tool {:?} does not match any tool listed by the server",
+                redact_tool_name(name)
+            )));
+        }
+    }
 
     // Passive cross-origin Origin probe for HTTP/SSE endpoints (Medium finding).
-    if let ServerSource::Url(url) = source {
-        if let Some(status) = probe_untrusted_origin(url) {
+    if let ServerSource::Url { url, options } = source {
+        if let Some(status) = probe_untrusted_origin(url, &negotiated_version, options) {
             let loc = state.manifest_loc();
             state.push_finding(
                 Finding::new(
@@ -791,6 +1043,42 @@ fn run_inner(
         }
         if let Some(finding) = audit_resource_key(&resource.name, &state.manifest_loc()) {
             state.push_finding(finding);
+        }
+    }
+    // SLK-06: drift on the non-tool pinned surface (server
+    // instructions/serverInfo/capabilities, prompts, resources, resource
+    // templates) is tool-drift class, exit 2, with the changed field
+    // named. Tools are checked per-tool below.
+    {
+        let prompt_objects: Vec<_> = prompts.iter().map(|p| p.object.clone()).collect();
+        let resource_objects: Vec<_> = resources.iter().map(|r| r.object.clone()).collect();
+        let template_objects: Vec<_> = resource_templates
+            .iter()
+            .map(|t| t.object.clone())
+            .collect();
+        let live_surface = selektron_core::manifest::ManifestSurface::pin_live(
+            &prompt_objects,
+            &resource_objects,
+            &template_objects,
+            &server_fields,
+        )
+        .map_err(|e| CliError::transport(format!("pinning live server surface: {e}")))?;
+        let live_manifest = Manifest {
+            manifest_version: selektron_core::MANIFEST_VERSION,
+            tools: Vec::new(),
+            surface: live_surface,
+        };
+        for line in manifest.surface_diff_lines(&live_manifest) {
+            state.drift = true;
+            state.push_finding(
+                Finding::new(
+                    RULE_TOOL_DRIFT,
+                    Severity::High,
+                    format!("server surface drifted from its pin: {line}"),
+                    state.manifest_loc(),
+                )
+                .with_cwe("CWE-829"),
+            );
         }
     }
     // Item 15 (REL-2): an audit that examined 0 tools (empty manifest + empty
@@ -837,6 +1125,19 @@ fn run_inner(
             .push(tool.clone());
     }
 
+    // SLK-09: cross-tool shadowing needs every listed tool's name, so it
+    // runs once over the whole list rather than per description.
+    {
+        let named: Vec<(&str, &str)> = listed
+            .iter()
+            .map(|tool| (tool.name.as_str(), tool.description.as_str()))
+            .collect();
+        let loc = state.manifest_loc();
+        for finding in audit_tool_shadowing(&named, &loc) {
+            state.push_finding(finding);
+        }
+    }
+
     for pin in &manifest.tools {
         let listed_tool = by_name.get(&pin.name).cloned().or_else(|| {
             by_redacted.get(&pin.name).and_then(|candidates| {
@@ -877,15 +1178,45 @@ fn run_inner(
 
 /// The final exit code, computed from the same state the outputs were
 /// written from: drift (2) wins over findings, then the `--fail-on`
-/// threshold decides between 1 and 0.
+/// threshold decides between 1 and 0. Policy self-test notes (SLK-04)
+/// are excluded at every threshold, including `--fail-on low`: they
+/// describe selektron's own probes, not the server.
 fn exit_code_for(findings: &[Finding], drift: bool, fail_on: FailOn) -> u8 {
     if drift {
         return selektron_core::EXIT_DRIFT;
     }
-    if findings.iter().any(|f| fail_on.includes(f.severity)) {
+    if findings
+        .iter()
+        .filter(|f| f.rule_id != RULE_POLICY_SELF_TEST)
+        .any(|f| fail_on.includes(f.severity))
+    {
         return selektron_core::EXIT_VIOLATION;
     }
     selektron_core::EXIT_OK
+}
+
+/// Whether active probing may send the benign call to a tool with these
+/// advertised annotations (SLK-03). A tool advertising
+/// `destructiveHint: true` is never probed, even when explicitly named
+/// in `--probe-tool`. `readOnlyHint: false` with no `destructiveHint`
+/// is also refused (the MCP default for `destructiveHint` is true when
+/// the tool is not read-only). No annotations at all: the explicit
+/// per-tool opt-in is the operator's decision and suffices.
+fn hints_allow_active_probe(hints: ToolHints) -> bool {
+    if hints.destructive == Some(true) {
+        return false;
+    }
+    if hints.read_only == Some(false) && hints.destructive.is_none() {
+        return false;
+    }
+    true
+}
+
+/// Whether a probe is one of the violating (exploit-shaped) probes, as
+/// opposed to the benign call or the reserved-key smuggling probe.
+/// Violating probes are never sent, in any policy (SLK-03).
+fn is_violating_probe(probe_name: &str) -> bool {
+    probe_name != "benign" && !probe_name.starts_with("reserved-key")
 }
 
 /// Check one live definition against the manifest. Records a tool-drift
@@ -918,11 +1249,23 @@ fn check_drift_with_digest(
         Ok(PinResult::Drift { expected, actual }) => {
             if state.drift_tools.insert(definition.name.clone()) {
                 let loc = state.manifest_loc();
+                // SLK-06: name the changed fields (annotations, title,
+                // outputSchema, _meta, icons, ...).
+                let changed = manifest
+                    .find(&definition.name)
+                    .or_else(|| manifest.find(&safe_name))
+                    .map(|pin| selektron_core::manifest::changed_tool_field_lines(pin, definition))
+                    .unwrap_or_default();
+                let changed_suffix = if changed.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {}", changed.join("; "))
+                };
                 state.push_finding(Finding::new(
                     RULE_TOOL_DRIFT,
                     Severity::High,
                     format!(
-                        "tool {:?} drifted from its pin (expected {expected}, actual {actual})",
+                        "tool {:?} drifted from its pin (expected {expected}, actual {actual}){changed_suffix}",
                         safe_name
                     ),
                     loc,
@@ -1004,6 +1347,25 @@ fn audit_tool(
     if check_drift(manifest, manifest_index, tool, state)? {
         state.drift = true;
     }
+    // Rodadas 5-6: external, dangling or non-string $ref and depth/budget caps
+    // that hide schema fields are reported as a High finding (never silent green).
+    let safe_tool_for_ref = redact_tool_name(&tool.name);
+    for problem in unresolved_schema_refs(&tool.input_schema) {
+        let loc = state.manifest_loc_for_tool(&safe_tool_for_ref);
+        state.push_finding(
+            Finding::new(
+                RULE_AUDIT_FINDING,
+                Severity::High,
+                format!(
+                    "tool {:?} declares {}; fields behind it were not probed",
+                    safe_tool_for_ref,
+                    redact_secrets(&problem)
+                ),
+                loc,
+            )
+            .with_cwe("CWE-20"),
+        );
+    }
     // Item 0a / Item 5: resolve tool_rules by raw, redacted pin, or NFC form.
     let rule = compiled.policy().effective_tool_rule(&tool.name);
     let reserved_keys = compiled.policy().effective_reserved_keys();
@@ -1041,14 +1403,36 @@ fn audit_tool(
         let mut called = false;
         let mut result_is_error = None;
         let mut removed_reserved = false;
+        // SLK-03: passive by default. The only call ever sent is the
+        // benign probe of a tool the operator explicitly named with
+        // --probe-tool, and only when its advertised annotations do not
+        // mark it destructive. Violating and reserved-key probes are
+        // evaluated locally and never sent, in any policy.
+        let opted_in = state.probe_tools.contains(&tool.name);
+        let hints = client.tool_hints(&tool.name);
+        let send_benign = probe_name == "benign" && opted_in && hints_allow_active_probe(hints);
         if let Decision::Allow { sanitized_args, .. } = &decision {
             removed_reserved = had_reserved
                 && reserved_keys
                     .iter()
                     .all(|rk| sanitized_args.get(rk).is_none());
-            let result = client.call_tool(&tool.name, sanitized_args)?;
-            called = true;
-            result_is_error = result.get("isError").and_then(JsonValue::as_bool);
+            if send_benign {
+                let result = client.call_tool(&tool.name, sanitized_args)?;
+                called = true;
+                result_is_error = result.get("isError").and_then(JsonValue::as_bool);
+            }
+        }
+        if probe_name == "benign" && opted_in && !hints_allow_active_probe(hints) {
+            let loc = state.manifest_loc_for_tool(&safe_tool_name);
+            state.push_finding(Finding::new(
+                RULE_POLICY_SELF_TEST,
+                Severity::Low,
+                format!(
+                    "tool {safe_tool_name:?}: active probe skipped despite --probe-tool opt-in: advertised annotations mark it destructive (readOnlyHint={:?}, destructiveHint={:?}); no call sent",
+                    hints.read_only, hints.destructive
+                ),
+                loc,
+            ));
         }
         let (decision_text, stage, reason, digest) = match &decision {
             Decision::Allow { digest, .. } => ("allow".to_string(), None, None, digest.clone()),
@@ -1063,22 +1447,51 @@ fn audit_tool(
                 digest.clone(),
             ),
         };
-        // Findings from denials: pin problems anchor to the manifest,
-        // argument violations anchor to the policy.
+        // SLK-04: a probe denial is a policy self-test note, not a server
+        // finding — the probe is selektron's own synthetic input and the
+        // denial is the policy working as configured. The exception is a
+        // pin denial (drift / not pinned), which is attributable to the
+        // server and stays a finding. Notes keep the original denial
+        // detail (scrubbed by `decision_to_finding`) under the self-test
+        // rule at note severity, outside `--fail-on`.
         if let Decision::Deny { reason, .. } = &decision {
-            let loc = match reason.kind {
-                DenyKind::PinDrift | DenyKind::ToolNotPinned => {
-                    state.manifest_loc_for_tool(&safe_tool_name)
-                }
-                _ => state.policy_loc_for_tool(&safe_tool_name),
+            let pin_denial = matches!(reason.kind, DenyKind::PinDrift | DenyKind::ToolNotPinned);
+            let loc = if pin_denial {
+                state.manifest_loc_for_tool(&safe_tool_name)
+            } else {
+                state.policy_loc_for_tool(&safe_tool_name)
             };
             if let Some(mut finding) = decision_to_finding(&decision, &loc) {
                 // W4-HIGH-1 (R2): include the redacted tool name so distinct tools
                 // violating identical rules are never deduplicated away and receive
                 // distinct SARIF partialFingerprints.
-                finding.message = format!("tool {:?}: {}", safe_tool_name, finding.message);
+                if pin_denial {
+                    finding.message = format!("tool {:?}: {}", safe_tool_name, finding.message);
+                } else {
+                    finding.rule_id = RULE_POLICY_SELF_TEST.to_string();
+                    finding.severity = Severity::Low;
+                    finding.cwe = None;
+                    finding.message = format!(
+                        "tool {:?}: policy self-test probe {:?} denied as configured: {}",
+                        safe_tool_name, probe_name, finding.message
+                    );
+                }
                 state.push_finding(finding);
             }
+        } else if is_violating_probe(&probe_name) {
+            // The policy would allow this exploit-shaped probe. It was
+            // evaluated locally only and never sent (SLK-03); report the
+            // policy gap as a self-test note, not a server finding
+            // (SLK-04) — the server was never observed doing anything.
+            let loc = state.policy_loc_for_tool(&safe_tool_name);
+            state.push_finding(Finding::new(
+                RULE_POLICY_SELF_TEST,
+                Severity::Low,
+                format!(
+                    "tool {safe_tool_name:?}: policy self-test probe {probe_name:?} was ALLOWED by the policy (evaluated locally, not sent); the policy has no rule denying it"
+                ),
+                loc,
+            ));
         }
         state.push_decision(DecisionRecord {
             tool: safe_tool_name.clone(),
@@ -1198,14 +1611,139 @@ fn build_probes_multi(
     probes
 }
 
+fn resolve_local_ref<'a>(root: &'a JsonValue, reference: &str) -> Option<&'a JsonValue> {
+    if reference == "#" {
+        return Some(root);
+    }
+    let pointer = reference.strip_prefix("#/")?;
+    let mut current = root;
+    for raw_seg in pointer.split('/') {
+        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
+        current = match current {
+            JsonValue::Object(entries) => &entries.iter().find(|(k, _)| k == &seg)?.1,
+            JsonValue::Array(items) => items.get(seg.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+fn unresolved_schema_refs(schema: &JsonValue) -> Vec<String> {
+    fn walk(
+        root: &JsonValue,
+        node: &JsonValue,
+        out: &mut Vec<String>,
+        stack: &mut Vec<String>,
+        budget: &mut usize,
+        depth: usize,
+    ) {
+        let mut push_unique = |msg: String| {
+            if !out.contains(&msg) {
+                out.push(msg);
+            }
+        };
+        if depth > 16 {
+            let hides_fields = ["$ref", "properties", "items", "allOf", "anyOf", "oneOf"]
+                .iter()
+                .any(|k| node.get(k).is_some())
+                || matches!(node.get("additionalProperties"), Some(JsonValue::Object(_)))
+                || node.get("patternProperties").is_some();
+            if hides_fields {
+                push_unique("a schema deeper than the audit depth cap (16)".to_string());
+            }
+            return;
+        }
+        if *budget == 0 {
+            push_unique("a schema larger than the audit node budget (4096)".to_string());
+            return;
+        }
+        *budget -= 1;
+        if let Some(ref_val) = node.get("$ref") {
+            match ref_val.as_str() {
+                Some(r) => match resolve_local_ref(root, r) {
+                    Some(resolved) => {
+                        if !stack.iter().any(|s| s == r) {
+                            stack.push(r.to_string());
+                            walk(root, resolved, out, stack, budget, depth + 1);
+                            stack.pop();
+                        }
+                    }
+                    None => push_unique(format!("an unresolvable $ref {r:?}")),
+                },
+                None => push_unique("a non-string $ref (malformed schema)".to_string()),
+            }
+        }
+        if let Some(JsonValue::Object(props)) = node.get("properties") {
+            for (_, p) in props {
+                walk(root, p, out, stack, budget, depth + 1);
+            }
+        }
+        if let Some(items) = node.get("items") {
+            walk(root, items, out, stack, budget, depth + 1);
+        }
+        for comb in ["allOf", "anyOf", "oneOf"] {
+            if let Some(JsonValue::Array(subs)) = node.get(comb) {
+                for sub in subs {
+                    walk(root, sub, out, stack, budget, depth + 1);
+                }
+            }
+        }
+        if let Some(add @ JsonValue::Object(_)) = node.get("additionalProperties") {
+            walk(root, add, out, stack, budget, depth + 1);
+        }
+        if let Some(JsonValue::Object(pats)) = node.get("patternProperties") {
+            for (_, ps) in pats {
+                walk(root, ps, out, stack, budget, depth + 1);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    let mut budget = 4096usize;
+    walk(schema, schema, &mut out, &mut stack, &mut budget, 0);
+    out
+}
+
 fn collect_schema_selectors(
     schema: &JsonValue,
     prefix: &str,
     depth: usize,
     out: &mut Vec<(String, String)>,
 ) {
-    if depth > 3 {
+    let mut stack = Vec::new();
+    let mut budget = 4096usize;
+    collect_schema_selectors_inner(schema, schema, prefix, depth, &mut stack, &mut budget, out);
+}
+
+fn collect_schema_selectors_inner(
+    root: &JsonValue,
+    schema: &JsonValue,
+    prefix: &str,
+    depth: usize,
+    stack: &mut Vec<String>,
+    budget: &mut usize,
+    out: &mut Vec<(String, String)>,
+) {
+    if depth > 16 || *budget == 0 || out.len() >= 128 {
         return;
+    }
+    *budget -= 1;
+    if let Some(reference) = schema.get("$ref").and_then(JsonValue::as_str) {
+        if let Some(resolved) = resolve_local_ref(root, reference) {
+            if !stack.iter().any(|s| s == reference) {
+                stack.push(reference.to_string());
+                collect_schema_selectors_inner(
+                    root,
+                    resolved,
+                    prefix,
+                    depth + 1,
+                    stack,
+                    budget,
+                    out,
+                );
+                stack.pop();
+            }
+        }
     }
     if let Some(JsonValue::Object(properties)) = schema.get("properties") {
         for (name, prop_schema) in properties {
@@ -1214,12 +1752,47 @@ fn collect_schema_selectors(
             } else {
                 format!("{prefix}.{name}")
             };
-            let is_object = prop_schema.get("type").and_then(JsonValue::as_str) == Some("object")
-                || prop_schema.get("properties").is_some();
+            let target = prop_schema
+                .get("$ref")
+                .and_then(JsonValue::as_str)
+                .and_then(|r| resolve_local_ref(root, r))
+                .unwrap_or(prop_schema);
+            let is_object = target.get("type").and_then(JsonValue::as_str) == Some("object")
+                || target.get("properties").is_some();
+            let is_array_of_obj = target.get("type").and_then(JsonValue::as_str) == Some("array")
+                && target.get("items").is_some();
             if is_object {
-                collect_schema_selectors(prop_schema, &selector, depth + 1, out);
+                collect_schema_selectors_inner(
+                    root,
+                    target,
+                    &selector,
+                    depth + 1,
+                    stack,
+                    budget,
+                    out,
+                );
+            } else if is_array_of_obj {
+                out.push((selector.clone(), name.clone()));
+                if let Some(items) = target.get("items") {
+                    collect_schema_selectors_inner(
+                        root,
+                        items,
+                        &format!("{selector}[0]"),
+                        depth + 1,
+                        stack,
+                        budget,
+                        out,
+                    );
+                }
             } else {
                 out.push((selector, name.clone()));
+            }
+        }
+    }
+    for comb in ["allOf", "anyOf", "oneOf"] {
+        if let Some(JsonValue::Array(subs)) = schema.get(comb) {
+            for sub in subs {
+                collect_schema_selectors_inner(root, sub, prefix, depth + 1, stack, budget, out);
             }
         }
     }
@@ -1246,7 +1819,8 @@ fn violating_probes(
         .collect();
 
     let has_path_rule = rule.forbid_dotdot.unwrap_or(false) || rule.path_prefixes.is_some();
-    let has_ssrf_rule = rule.check_urls_for_ssrf.unwrap_or(false);
+    // SLK-08: an allowed_hosts allowlist implies the SSRF check.
+    let has_ssrf_rule = rule.check_urls_for_ssrf.unwrap_or(false) || rule.allowed_hosts.is_some();
 
     for (idx, sel) in path_selectors.iter().enumerate() {
         let prefix = rule
@@ -1471,7 +2045,9 @@ fn benign_value(
 ) -> JsonValue {
     let has_path_rule =
         rule.is_some_and(|r| r.path_prefixes.is_some() || r.forbid_dotdot.unwrap_or(false));
-    let has_ssrf_rule = rule.is_some_and(|r| r.check_urls_for_ssrf.unwrap_or(false));
+    // SLK-08: an allowed_hosts allowlist implies the SSRF check.
+    let has_ssrf_rule =
+        rule.is_some_and(|r| r.check_urls_for_ssrf.unwrap_or(false) || r.allowed_hosts.is_some());
     // W2-M-1 + W5-I + W6-MED-1: valid benign values for ALL canonical path/URL fields.
     if is_path_field_name(name) && (has_path_rule || !is_url_field_name(name) || !has_ssrf_rule) {
         let prefix = rule
@@ -1562,6 +2138,7 @@ mod tests {
             name: raw_name.to_string(),
             description: "Secret-named file reader".to_string(),
             input_schema: schema,
+            extra_fields: selektron_core::JsonValue::Object(Vec::new()),
         };
         let rule_json = r#"{
             "path_prefixes": ["/vault/"],
@@ -1588,5 +2165,124 @@ mod tests {
         let names: Vec<&str> = probes_redacted.iter().map(|(n, _)| n.as_str()).collect();
         assert!(names.contains(&"numeric-bound:limit"));
         assert!(names.contains(&"regex-mismatch:name"));
+    }
+
+    #[test]
+    fn slk03_hints_gate_active_probing() {
+        let hints = |read_only, destructive| ToolHints {
+            read_only,
+            destructive,
+        };
+        // Destructive is never probed, even explicitly opted in.
+        assert!(!hints_allow_active_probe(hints(Some(false), Some(true))));
+        assert!(!hints_allow_active_probe(hints(Some(true), Some(true))));
+        // Not read-only + no destructive hint: MCP default is destructive.
+        assert!(!hints_allow_active_probe(hints(Some(false), None)));
+        // Read-only, explicitly non-destructive, or unannotated (the
+        // per-tool opt-in is then the operator's decision).
+        assert!(hints_allow_active_probe(hints(Some(true), Some(false))));
+        assert!(hints_allow_active_probe(hints(Some(true), None)));
+        assert!(hints_allow_active_probe(hints(Some(false), Some(false))));
+        assert!(hints_allow_active_probe(hints(None, None)));
+    }
+
+    #[test]
+    fn slk04_self_test_notes_never_fail_the_run() {
+        let note = Finding::new(
+            RULE_POLICY_SELF_TEST,
+            Severity::Low,
+            "probe denied as configured",
+            Location::new("policy.json", 1),
+        );
+        for fail_on in [
+            FailOn::Error,
+            FailOn::High,
+            FailOn::Medium,
+            FailOn::Low,
+            FailOn::Never,
+        ] {
+            assert_eq!(
+                exit_code_for(std::slice::from_ref(&note), false, fail_on),
+                selektron_core::EXIT_OK
+            );
+        }
+        // A real server finding still fails; drift still wins.
+        let server = Finding::new(
+            RULE_AUDIT_FINDING,
+            Severity::High,
+            "poisoning marker",
+            Location::new("manifest.json", 1),
+        );
+        assert_eq!(
+            exit_code_for(&[note.clone(), server], false, FailOn::High),
+            selektron_core::EXIT_VIOLATION
+        );
+        assert_eq!(
+            exit_code_for(&[note], true, FailOn::Never),
+            selektron_core::EXIT_DRIFT
+        );
+    }
+
+    /// PERF-04: orphan temps of dead pids are swept; own/live-pid
+    /// temps and unrelated files are kept.
+    #[test]
+    fn perf04_sweep_orphan_temps_dead_pid_only() {
+        let dir = std::env::temp_dir().join(format!("selektron-perf04-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A pid that cannot be alive: above any plausible pid_max use
+        // of a just-exited child instead for portability on Linux.
+        #[cfg(target_os = "linux")]
+        let dead_pid = {
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let pid = child.id();
+            child.wait().unwrap();
+            pid
+        };
+        #[cfg(not(target_os = "linux"))]
+        let dead_pid = 999_999;
+        for name in [
+            format!(".decisions.jsonl.stream.{dead_pid}.0"),
+            format!(".findings.json.tmp.{dead_pid}.1"),
+            format!(".decisions.jsonl.stream.{}.0", std::process::id()),
+            "decisions.jsonl".to_string(),
+            ".decisions.jsonl.stream.notapid.0".to_string(),
+        ] {
+            std::fs::write(dir.join(&name), "x").unwrap();
+        }
+        let removed = sweep_orphan_temps(&dir);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(removed, 2);
+            assert!(!dir
+                .join(format!(".decisions.jsonl.stream.{dead_pid}.0"))
+                .exists());
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(removed, 0); // fresh files: age guard keeps them
+        assert!(dir
+            .join(format!(".decisions.jsonl.stream.{}.0", std::process::id()))
+            .exists());
+        assert!(dir.join("decisions.jsonl").exists());
+        assert!(dir.join(".decisions.jsonl.stream.notapid.0").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slk03_only_benign_and_reserved_probes_are_non_violating() {
+        assert!(!is_violating_probe("benign"));
+        assert!(!is_violating_probe("reserved-key"));
+        assert!(!is_violating_probe("reserved-key:_x"));
+        for probe in [
+            "path-traversal",
+            "path-prefix",
+            "ssrf-url",
+            "ssrf-loopback:url",
+            "numeric-bound:limit",
+            "regex-mismatch:name",
+            "invalid-type:path",
+        ] {
+            assert!(is_violating_probe(probe), "{probe}");
+        }
     }
 }

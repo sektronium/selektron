@@ -1,7 +1,7 @@
 //! `selektron hygiene [--root <dir>]`: repository hygiene checks.
 //!
-//! * Version coherence: every `Cargo.toml` version is `0.1.0` (or
-//!   `version.workspace = true`, which inherits the workspace `0.1.0`).
+//! * Version coherence: every `Cargo.toml` version is `0.1.1` (or
+//!   `version.workspace = true`, which inherits the workspace `0.1.1`).
 //! * No local absolute paths, PII (email addresses), or secrets in the
 //!   working tree. The secret pattern list is deliberately small and is
 //!   documented here:
@@ -25,6 +25,15 @@
 //! Exit 0 clean, 1 findings (each printed as `file:line: message`),
 //! 4 error (unusable root). The working tree is scanned directly; no
 //! git repository is required and `.git` / `target` are skipped.
+//!
+//! SLK-16: the defaults above are this repository's own conventions
+//! (binary version, Apache-2.0, no email addresses). Scanning another
+//! repository can override them with `--expected-version`, `--license`
+//! / `--license-marker`, and `--allow-email`, or a `--config` JSON file
+//! (`expected_version`, `license`, `license_markers`, `allow_emails`);
+//! flags override the file. Without any configuration the behaviour is
+//! byte-for-byte the historical one, so `hygiene` on this repo is
+//! unchanged.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,7 +58,195 @@ impl HygieneFinding {
     }
 }
 
-pub fn run(root: &str) -> Result<u8, CliError> {
+/// Hygiene expectations (SLK-16). `None` fields keep the historical
+/// defaults (this binary's version, full Apache-2.0 markers, no email
+/// allowlist), so an unconfigured run is unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct HygieneConfig {
+    /// Expected `Cargo.toml` version; `Some("any")` checks only that a
+    /// version is declared, not its value.
+    pub expected_version: Option<String>,
+    /// License name: `apache-2.0` (default), `mit`, or `none` (skip
+    /// the LICENSE check entirely).
+    pub license: Option<String>,
+    /// Explicit LICENSE markers; overrides `license` when non-empty.
+    pub license_markers: Vec<String>,
+    /// Email addresses allowed in the tree (exact, case-insensitive,
+    /// or `*@domain` for a whole domain). Repeatable.
+    pub allow_emails: Vec<String>,
+}
+
+impl HygieneConfig {
+    /// Load a config JSON file, then let CLI flags override it
+    /// (SLK-16). Unknown keys and wrong types are config errors
+    /// (exit 4), never silently ignored.
+    pub fn load(
+        config_path: Option<&str>,
+        expected_version: Option<&str>,
+        license: Option<&str>,
+        license_markers: &[String],
+        allow_emails: &[String],
+    ) -> Result<Self, CliError> {
+        let mut config = HygieneConfig::default();
+        if let Some(path) = config_path {
+            let text = fs::read_to_string(path)
+                .map_err(|e| CliError::config(format!("reading hygiene config {path:?}: {e}")))?;
+            let value = selektron_core::parse_strict(&text).map_err(|e| {
+                CliError::config(format!("hygiene config {path:?} is not strict JSON: {e}"))
+            })?;
+            let selektron_core::JsonValue::Object(entries) = value else {
+                return Err(CliError::config(format!(
+                    "hygiene config {path:?} must be a JSON object"
+                )));
+            };
+            for (key, val) in entries {
+                match (key.as_str(), val) {
+                    ("expected_version", selektron_core::JsonValue::String(v)) => {
+                        config.expected_version = Some(v)
+                    }
+                    ("license", selektron_core::JsonValue::String(v)) => config.license = Some(v),
+                    ("license_markers", selektron_core::JsonValue::Array(items)) => {
+                        config.license_markers = string_list(items, path, "license_markers")?;
+                    }
+                    ("allow_emails", selektron_core::JsonValue::Array(items)) => {
+                        config.allow_emails = string_list(items, path, "allow_emails")?;
+                    }
+                    ("expected_version" | "license" | "license_markers" | "allow_emails", _) => {
+                        return Err(CliError::config(format!(
+                            "hygiene config {path:?}: {key:?} has the wrong type"
+                        )));
+                    }
+                    (other, _) => {
+                        return Err(CliError::config(format!(
+                            "hygiene config {path:?}: unknown key {other:?} (expected                              expected_version, license, license_markers, allow_emails)"
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(v) = expected_version {
+            config.expected_version = Some(v.to_string());
+        }
+        if let Some(v) = license {
+            config.license = Some(v.to_string());
+        }
+        if !license_markers.is_empty() {
+            config.license_markers = license_markers.to_vec();
+        }
+        if !allow_emails.is_empty() {
+            config.allow_emails = allow_emails.to_vec();
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), CliError> {
+        if let Some(version) = &self.expected_version {
+            if version.is_empty() || version.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(CliError::config(format!(
+                    "--expected-version {version:?} is not a usable version string"
+                )));
+            }
+        }
+        if let Some(license) = &self.license {
+            match license.to_ascii_lowercase().as_str() {
+                "apache-2.0" | "mit" | "none" => {}
+                _ => {
+                    return Err(CliError::config(format!(
+                        "--license {license:?}: expected apache-2.0, mit, or none                          (or use --license-marker for custom markers)"
+                    )));
+                }
+            }
+        }
+        for marker in &self.license_markers {
+            if marker.is_empty() {
+                return Err(CliError::config("--license-marker must not be empty"));
+            }
+        }
+        for email in &self.allow_emails {
+            // Exact address or *@domain; anything else would silently
+            // allow nothing, so reject it as a config error.
+            let domain_ok = email
+                .strip_prefix("*@")
+                .is_some_and(|d| !d.is_empty() && d.contains('.') && !d.contains('@'));
+            if !domain_ok && find_email(email).as_deref() != Some(email.as_str()) {
+                return Err(CliError::config(format!(
+                    "--allow-email {email:?}: expected an email address or *@domain"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn expected_version(&self) -> &str {
+        self.expected_version
+            .as_deref()
+            .unwrap_or(selektron_core::VERSION)
+    }
+
+    /// LICENSE markers to require, or `None` to skip the check.
+    fn license_markers(&self) -> Option<Vec<String>> {
+        if !self.license_markers.is_empty() {
+            return Some(self.license_markers.clone());
+        }
+        match self
+            .license
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("none") => None,
+            Some("mit") => Some(vec![
+                "MIT License".to_string(),
+                "Permission is hereby granted, free of charge".to_string(),
+            ]),
+            _ => Some(
+                [
+                    "Apache License",
+                    "Version 2.0, January 2004",
+                    "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION",
+                    "END OF TERMS AND CONDITIONS",
+                    "APPENDIX: How to apply the Apache License to your work",
+                ]
+                .iter()
+                .map(|m| m.to_string())
+                .collect(),
+            ),
+        }
+    }
+
+    fn email_allowed(&self, email: &str) -> bool {
+        let email = email.to_ascii_lowercase();
+        self.allow_emails.iter().any(|allowed| {
+            let allowed = allowed.to_ascii_lowercase();
+            match allowed.strip_prefix("*@") {
+                Some(domain) => email.rsplit_once('@').is_some_and(|(_, d)| d == domain),
+                None => email == allowed,
+            }
+        })
+    }
+}
+
+fn string_list(
+    items: Vec<selektron_core::JsonValue>,
+    path: &str,
+    key: &str,
+) -> Result<Vec<String>, CliError> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            selektron_core::JsonValue::String(v) => out.push(v),
+            _ => {
+                return Err(CliError::config(format!(
+                    "hygiene config {path:?}: {key:?} must be an array of strings"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn run(root: &str, config: &HygieneConfig) -> Result<u8, CliError> {
     let root_path = Path::new(root);
     if !root_path.is_dir() {
         return Err(CliError::config(format!(
@@ -57,10 +254,10 @@ pub fn run(root: &str) -> Result<u8, CliError> {
         )));
     }
     let mut findings: Vec<HygieneFinding> = Vec::new();
-    check_versions(root_path, &mut findings)?;
-    scan_tree(root_path, root_path, &mut findings)?;
+    check_versions(root_path, config, &mut findings)?;
+    scan_tree(root_path, root_path, config, &mut findings)?;
     check_workflow_pins(root_path, &mut findings)?;
-    check_license(root_path, &mut findings)?;
+    check_license(root_path, config, &mut findings)?;
 
     for finding in &findings {
         println!("{}:{}: {}", finding.file, finding.line, finding.message);
@@ -84,7 +281,13 @@ fn display_path(root: &Path, path: &Path) -> String {
 // Version coherence
 // ---------------------------------------------------------------------------
 
-fn check_versions(root: &Path, findings: &mut Vec<HygieneFinding>) -> Result<(), CliError> {
+fn check_versions(
+    root: &Path,
+    config: &HygieneConfig,
+    findings: &mut Vec<HygieneFinding>,
+) -> Result<(), CliError> {
+    let expected = config.expected_version();
+    let any_version = expected == "any";
     let mut manifests = Vec::new();
     collect_files(root, &mut manifests, "Cargo.toml")?;
     if manifests.is_empty() {
@@ -138,11 +341,11 @@ fn check_versions(root: &Path, findings: &mut Vec<HygieneFinding>) -> Result<(),
                 if is_workspace_root {
                     workspace_version_seen = true;
                 }
-                if value != selektron_core::VERSION {
+                if !any_version && value != expected {
                     findings.push(HygieneFinding::new(
                         display.clone(),
                         line_number,
-                        format!("version {value:?} is not {}", selektron_core::VERSION),
+                        format!("version {value:?} is not {expected}"),
                     ));
                 }
             }
@@ -151,21 +354,20 @@ fn check_versions(root: &Path, findings: &mut Vec<HygieneFinding>) -> Result<(),
             findings.push(HygieneFinding::new(
                 display,
                 1,
-                "no version found (expected version = \"0.1.0\" or version.workspace = true)",
+                format!(
+                    "no version found (expected version = {expected:?} or version.workspace = true)"
+                ),
             ));
         } else if !is_workspace_root && !has_workspace_inherit {
             // A crate manifest with a literal version was already checked
             // above; nothing more to do.
         }
     }
-    if !workspace_version_seen {
+    if !workspace_version_seen && !any_version {
         findings.push(HygieneFinding::new(
             "Cargo.toml".to_string(),
             1,
-            format!(
-                "workspace Cargo.toml has no version = {:?}",
-                selektron_core::VERSION
-            ),
+            format!("root Cargo.toml has no version = {expected:?}"),
         ));
     }
     Ok(())
@@ -243,7 +445,12 @@ fn collect_scannable_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Cli
 /// Parallel content scan across CPU cores via `std::thread::scope`
 /// (V8-CONCURRENCY): lock-free per-worker finding buffers merged in exact
 /// deterministic `(file, line, message)` order.
-fn scan_tree(root: &Path, dir: &Path, findings: &mut Vec<HygieneFinding>) -> Result<(), CliError> {
+fn scan_tree(
+    root: &Path,
+    dir: &Path,
+    config: &HygieneConfig,
+    findings: &mut Vec<HygieneFinding>,
+) -> Result<(), CliError> {
     let mut files = Vec::new();
     collect_scannable_files(dir, &mut files)?;
     let workers = std::thread::available_parallelism()
@@ -251,7 +458,7 @@ fn scan_tree(root: &Path, dir: &Path, findings: &mut Vec<HygieneFinding>) -> Res
         .unwrap_or(1);
     if files.len() < 16 || workers <= 1 {
         for path in &files {
-            scan_file(root, path, findings);
+            scan_file(root, path, config, findings);
         }
         return Ok(());
     }
@@ -263,7 +470,7 @@ fn scan_tree(root: &Path, dir: &Path, findings: &mut Vec<HygieneFinding>) -> Res
                 scope.spawn(move || {
                     let mut local = Vec::new();
                     for path in chunk {
-                        scan_file(root, path, &mut local);
+                        scan_file(root, path, config, &mut local);
                     }
                     local
                 })
@@ -287,7 +494,7 @@ fn scan_tree(root: &Path, dir: &Path, findings: &mut Vec<HygieneFinding>) -> Res
     Ok(())
 }
 
-fn scan_file(root: &Path, path: &Path, findings: &mut Vec<HygieneFinding>) {
+fn scan_file(root: &Path, path: &Path, config: &HygieneConfig, findings: &mut Vec<HygieneFinding>) {
     use std::io::Read;
     let display = display_path(root, path);
     let file = match fs::File::open(path) {
@@ -346,7 +553,12 @@ fn scan_file(root: &Path, path: &Path, findings: &mut Vec<HygieneFinding>) {
                 format!("secret-shaped string ({redacted})"),
             ));
         }
-        if find_email(line).is_some() {
+        // SLK-16: every address on the line is checked against the
+        // allowlist; one allowed address must not mask a second one.
+        if find_emails(line)
+            .iter()
+            .any(|email| !config.email_allowed(email))
+        {
             // W3-LOW-2: never echo raw PII email addresses verbatim to stdout/CI logs.
             findings.push(HygieneFinding::new(
                 display.clone(),
@@ -553,9 +765,16 @@ fn find_secret(line: &str) -> Option<String> {
 
 /// A plausible email address (PII), zero-alloc on clean lines (V14-PERF).
 fn find_email(line: &str) -> Option<String> {
+    find_emails(line).into_iter().next()
+}
+
+/// Every plausible email address on the line (SLK-16 allowlist checks
+/// each one; an allowed first address must not mask a second).
+fn find_emails(line: &str) -> Vec<String> {
+    let mut found = Vec::new();
     let bytes = line.as_bytes();
     if !bytes.contains(&b'@') {
-        return None;
+        return found;
     }
     for (at, &b) in bytes.iter().enumerate() {
         if b != b'@' {
@@ -584,12 +803,15 @@ fn find_email(line: &str) -> Option<String> {
         }
         let right = &line[at + 1..right_end];
         if let Some((_, tld)) = right.rsplit_once('.') {
-            if tld.len() >= 2 && tld.bytes().all(|c| c.is_ascii_alphabetic()) {
-                return Some(line[left_start..right_end].to_string());
+            if tld.len() >= 2
+                && tld.bytes().all(|c| c.is_ascii_alphabetic())
+                && !tld.eq_ignore_ascii_case("invalid")
+            {
+                found.push(line[left_start..right_end].to_string());
             }
         }
     }
-    None
+    found
 }
 
 // ---------------------------------------------------------------------------
@@ -631,10 +853,13 @@ fn check_workflow_pins(root: &Path, findings: &mut Vec<HygieneFinding>) -> Resul
             }
         };
         let display = display_path(root, &file);
-        let is_demo_or_action = file
+        // `action.yml` itself defines the `binary-path` input; every
+        // workflow that *uses* it is flagged below (D-03: no demo-workflow
+        // exception remains).
+        let is_action = file
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n == "audit-demo.yml" || n == "action.yml");
+            .is_some_and(|n| n == "action.yml");
         for (index, line) in text.lines().enumerate() {
             let line_number = index as u32 + 1;
             let trimmed = line.trim_start();
@@ -642,12 +867,12 @@ fn check_workflow_pins(root: &Path, findings: &mut Vec<HygieneFinding>) -> Resul
                 continue;
             }
             // A-28: `binary-path` skips SHA256SUMS verification by design; forbid
-            // it in any workflow other than the pre-release local `audit-demo.yml`.
-            if !is_demo_or_action && trimmed.starts_with("binary-path:") {
+            // it in any workflow (D-03).
+            if !is_action && trimmed.starts_with("binary-path:") {
                 findings.push(HygieneFinding::new(
                     display.clone(),
                     line_number,
-                    "binary-path skips SHA256SUMS verification and is forbidden outside audit-demo.yml",
+                    "binary-path skips SHA256SUMS verification and is forbidden in workflows",
                 ));
             }
             // Match actual YAML step `uses:` / `- uses:` keys (including
@@ -691,7 +916,15 @@ fn check_workflow_pins(root: &Path, findings: &mut Vec<HygieneFinding>) -> Resul
 // LICENSE
 // ---------------------------------------------------------------------------
 
-fn check_license(root: &Path, findings: &mut Vec<HygieneFinding>) -> Result<(), CliError> {
+fn check_license(
+    root: &Path,
+    config: &HygieneConfig,
+    findings: &mut Vec<HygieneFinding>,
+) -> Result<(), CliError> {
+    // SLK-16: --license none (and no explicit markers) skips the check.
+    let Some(required) = config.license_markers() else {
+        return Ok(());
+    };
     let path = root.join("LICENSE");
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -699,24 +932,17 @@ fn check_license(root: &Path, findings: &mut Vec<HygieneFinding>) -> Result<(), 
             findings.push(HygieneFinding::new(
                 "LICENSE".to_string(),
                 1,
-                "LICENSE file missing or unreadable (full Apache-2.0 text required)",
+                "LICENSE file missing or unreadable (configured license text required)",
             ));
             return Ok(());
         }
     };
-    let required = [
-        "Apache License",
-        "Version 2.0, January 2004",
-        "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION",
-        "END OF TERMS AND CONDITIONS",
-        "APPENDIX: How to apply the Apache License to your work",
-    ];
-    for marker in required {
-        if !text.contains(marker) {
+    for marker in &required {
+        if !text.contains(marker.as_str()) {
             findings.push(HygieneFinding::new(
                 "LICENSE".to_string(),
                 1,
-                format!("LICENSE is missing Apache-2.0 marker {marker:?}"),
+                format!("LICENSE is missing license marker {marker:?}"),
             ));
         }
     }
@@ -814,7 +1040,7 @@ mod tests {
         .unwrap();
         check_workflow_pins(&dir, &mut findings).unwrap();
         assert_eq!(findings.len(), 2);
-        // A-28: binary-path outside audit-demo.yml must be flagged.
+        // A-28/D-03: binary-path in any workflow must be flagged.
         std::fs::write(
             wf.join("prod.yml"),
             "      - uses: ./action.yml

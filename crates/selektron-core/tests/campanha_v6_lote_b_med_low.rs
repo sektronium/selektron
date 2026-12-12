@@ -74,11 +74,13 @@ fn w5_b_tool_digest_distinguishes_integers_above_2pow53_with_controls() {
         name: "t".to_string(),
         description: "d".to_string(),
         input_schema: s1,
+        extra_fields: selektron_core::JsonValue::Object(Vec::new()),
     };
     let d2 = ToolDefinition {
         name: "t".to_string(),
         description: "d".to_string(),
         input_schema: s2,
+        extra_fields: selektron_core::JsonValue::Object(Vec::new()),
     };
     let h1 = tool_digest(&d1).unwrap();
     let h2 = tool_digest(&d2).unwrap();
@@ -86,6 +88,7 @@ fn w5_b_tool_digest_distinguishes_integers_above_2pow53_with_controls() {
     let manifest = Manifest {
         manifest_version: MANIFEST_VERSION,
         tools: vec![pin_from_definition(&d1, &h1)],
+        surface: Default::default(),
     };
     assert!(matches!(
         verify_pin(&manifest, &d2).unwrap(),
@@ -169,11 +172,13 @@ fn w4_med1_and_w2_l6_manifest_self_consistency_detects_tampering_and_dup_pins() 
         name: "read_file".to_string(),
         description: "Read a file safely.".to_string(),
         input_schema: parse_strict(r#"{"type":"object"}"#).unwrap(),
+        extra_fields: selektron_core::JsonValue::Object(Vec::new()),
     };
     let good_digest = tool_digest(&def).unwrap();
     let good_manifest = Manifest {
         manifest_version: MANIFEST_VERSION,
         tools: vec![pin_from_definition(&def, &good_digest)],
+        surface: Default::default(),
     };
     assert!(good_manifest.check_self_consistency(&loc()).is_empty());
 
@@ -195,14 +200,17 @@ fn w4_med1_and_w2_l6_manifest_self_consistency_detects_tampering_and_dup_pins() 
                 description: "d".to_string(),
                 input_schema: parse_strict("{}").unwrap(),
                 digest: good_digest,
+                extra_fields: selektron_core::JsonValue::Object(Vec::new()),
             },
             ToolPin {
                 name: red,
                 description: "d".to_string(),
                 input_schema: parse_strict("{}").unwrap(),
                 digest: "0".repeat(64),
+                extra_fields: selektron_core::JsonValue::Object(Vec::new()),
             },
         ],
+        surface: Default::default(),
     };
     assert!(
         dup_manifest
@@ -296,6 +304,7 @@ fn w2_l3_legacy_pin_agrees_between_verify_pin_and_check_drift() {
         name: raw.to_string(),
         description: "desc".to_string(),
         input_schema: parse_strict(r#"{"type":"object"}"#).unwrap(),
+        extra_fields: selektron_core::JsonValue::Object(Vec::new()),
     };
     let digest = tool_digest(&def).unwrap();
     let legacy_manifest = Manifest {
@@ -305,7 +314,9 @@ fn w2_l3_legacy_pin_agrees_between_verify_pin_and_check_drift() {
             description: "desc".to_string(),
             input_schema: parse_strict(r#"{"type":"object"}"#).unwrap(),
             digest,
+            extra_fields: selektron_core::JsonValue::Object(Vec::new()),
         }],
+        surface: Default::default(),
     };
     assert!(matches!(
         verify_pin(&legacy_manifest, &def).unwrap(),

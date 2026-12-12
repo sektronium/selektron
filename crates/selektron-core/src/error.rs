@@ -2,107 +2,19 @@
 //! [`CoreError`]; evaluation itself never errors — it returns a [`Decision`]
 //! (fail-closed) instead.
 //!
+//! ECO-01 (single source): [`JsonError`] is `jsonlatch`'s type, re-exported
+//! — there is no local copy of the parser error enum. [`CoreError`] stays
+//! selektron-specific because it also carries the policy/manifest schema
+//! failures that `jsonlatch` (correctly, JSN-02) does not know about;
+//! `jsonlatch` errors convert into it via `From`.
+//!
 //! [`Decision`]: crate::policy::Decision
 
 use std::fmt;
 
-/// Errors from the strict JSON parser ([`crate::json`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum JsonError {
-    /// An object contains the same key twice.
-    DuplicateKey {
-        /// The duplicated key.
-        key: String,
-    },
-    /// Input ended where a value was expected.
-    UnexpectedEof,
-    /// An unexpected byte was found (`pos` is the byte offset).
-    UnexpectedChar {
-        /// Byte offset of the offending byte.
-        pos: usize,
-        /// The offending byte.
-        byte: u8,
-    },
-    /// A number literal is malformed.
-    InvalidNumber {
-        /// Byte offset where the number starts.
-        pos: usize,
-    },
-    /// A number literal overflows to a non-finite `f64` (e.g. `1e999`).
-    NonFiniteNumber,
-    /// Nesting exceeds [`crate::MAX_JSON_DEPTH`].
-    DepthExceeded,
-    /// Non-whitespace content after the top-level value.
-    TrailingContent {
-        /// Byte offset of the trailing content.
-        pos: usize,
-    },
-    /// An invalid `\` escape sequence.
-    InvalidEscape {
-        /// Byte offset of the backslash.
-        pos: usize,
-    },
-    /// A `\u` escape with a lone (unpaired) surrogate.
-    LoneSurrogate {
-        /// Byte offset of the escape.
-        pos: usize,
-    },
-    /// An unescaped control character (`U+0000..U+001F`) inside a string.
-    ControlCharacter {
-        /// Byte offset of the character.
-        pos: usize,
-    },
-    /// Input bytes are not valid UTF-8.
-    InvalidUtf8,
-}
-
-impl fmt::Display for JsonError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            JsonError::DuplicateKey { key } => {
-                write!(f, "duplicate key {key:?} in the same JSON object")
-            }
-            JsonError::UnexpectedEof => f.write_str("unexpected end of JSON input"),
-            JsonError::UnexpectedChar { pos, byte } => {
-                write!(
-                    f,
-                    "unexpected byte 0x{byte:02x} at offset {pos} in JSON input"
-                )
-            }
-            JsonError::InvalidNumber { pos } => {
-                write!(f, "invalid number at offset {pos} in JSON input")
-            }
-            JsonError::NonFiniteNumber => {
-                f.write_str("non-finite number (NaN/Infinity or overflow) in JSON input")
-            }
-            JsonError::DepthExceeded => {
-                write!(f, "JSON nesting exceeds the maximum depth")
-            }
-            JsonError::TrailingContent { pos } => {
-                write!(f, "trailing content at offset {pos} after JSON value")
-            }
-            JsonError::InvalidEscape { pos } => {
-                write!(f, "invalid escape sequence at offset {pos} in JSON string")
-            }
-            JsonError::LoneSurrogate { pos } => {
-                write!(
-                    f,
-                    "lone surrogate in \\u escape at offset {pos} in JSON string"
-                )
-            }
-            JsonError::ControlCharacter { pos } => {
-                write!(
-                    f,
-                    "unescaped control character at offset {pos} in JSON string"
-                )
-            }
-            JsonError::InvalidUtf8 => f.write_str("input is not valid UTF-8"),
-        }
-    }
-}
-
-impl std::error::Error for JsonError {}
+/// Errors from the strict JSON parser ([`crate::json`], implemented by
+/// `jsonlatch` — ECO-01).
+pub use jsonlatch::JsonError;
 
 /// Top-level error for `selektron-core` operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,5 +63,20 @@ impl std::error::Error for CoreError {
 impl From<JsonError> for CoreError {
     fn from(err: JsonError) -> Self {
         CoreError::Json(err)
+    }
+}
+
+impl From<jsonlatch::CoreError> for CoreError {
+    fn from(err: jsonlatch::CoreError) -> Self {
+        match err {
+            jsonlatch::CoreError::Json(err) => CoreError::Json(err),
+            jsonlatch::CoreError::PayloadTooLarge { size, limit } => {
+                CoreError::PayloadTooLarge { size, limit }
+            }
+            // jsonlatch::CoreError is #[non_exhaustive]; a future variant
+            // must fail closed with its message preserved, never be
+            // silently reclassified as a JSON syntax error.
+            other => CoreError::Policy(format!("jsonlatch error: {other}")),
+        }
     }
 }

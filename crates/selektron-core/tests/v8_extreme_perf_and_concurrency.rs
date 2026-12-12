@@ -88,11 +88,13 @@ fn v8_lock_free_8_thread_concurrent_evaluate_indexed_80k_calls() {
         name: "read_file".to_string(),
         description: "read".to_string(),
         input_schema: schema.clone(),
+        extra_fields: selektron_core::JsonValue::Object(Vec::new()),
     });
     let def_fetch = Arc::new(ToolDefinition {
         name: "fetch_url".to_string(),
         description: "fetch".to_string(),
         input_schema: schema,
+        extra_fields: selektron_core::JsonValue::Object(Vec::new()),
     });
     let manifest = Arc::new(Manifest {
         manifest_version: MANIFEST_VERSION,
@@ -100,6 +102,7 @@ fn v8_lock_free_8_thread_concurrent_evaluate_indexed_80k_calls() {
             pin_from_definition(&def_read, &tool_digest(&def_read).unwrap()),
             pin_from_definition(&def_fetch, &tool_digest(&def_fetch).unwrap()),
         ],
+        surface: Default::default(),
     });
     let idx = Arc::new(manifest.index());
     let args_ok =
@@ -192,6 +195,7 @@ fn v8_parallel_manifest_check_drift_and_self_consistency_at_t512() {
             name: format!("tool_{i:04}"),
             description: format!("tool description {i}"),
             input_schema: schema.clone(),
+            extra_fields: selektron_core::JsonValue::Object(Vec::new()),
         };
         let d = tool_digest(&def).unwrap();
         pins.push(pin_from_definition(&def, &d));
@@ -200,6 +204,7 @@ fn v8_parallel_manifest_check_drift_and_self_consistency_at_t512() {
     let manifest = Manifest {
         manifest_version: MANIFEST_VERSION,
         tools: pins,
+        surface: Default::default(),
     };
     let loc = Location::new("manifest.json", 1);
     assert!(manifest.check_self_consistency(&loc).is_empty());

@@ -142,7 +142,7 @@ fn v7_bounded_read_rejects_oversize_policy_and_hygiene_file_without_oom() {
 
     let hdir = dir.join("hyg");
     std::fs::create_dir_all(&hdir).unwrap();
-    std::fs::write(hdir.join("Cargo.toml"), "[package]\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(hdir.join("Cargo.toml"), "[package]\nversion = \"0.1.1\"\n").unwrap();
     std::fs::write(
         hdir.join("LICENSE"),
         "Apache License\nVersion 2.0, January 2004\nEND OF TERMS AND CONDITIONS\nAPPENDIX\n",

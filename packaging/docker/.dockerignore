@@ -1,0 +1,10 @@
+# Copiar para a raiz do repo antes do build (docker só lê o .dockerignore
+# da raiz do contexto). Não editar o repo sem autorização — ver ../README.md.
+.git
+target
+packaging
+benches/results
+demo
+docs
+*.md
+!README.md

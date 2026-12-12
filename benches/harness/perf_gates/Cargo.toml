@@ -1,6 +1,6 @@
 [package]
 name = "selektron-perf-gates"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 
 # Detached performance regression harness (Item 21 Tests #20-#29 & Item 22 G1-G12).

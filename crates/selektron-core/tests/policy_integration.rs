@@ -100,10 +100,13 @@ fn pin_verification_through_evaluate() {
         name: "read_file".to_string(),
         description: "Read a file".to_string(),
         input_schema: parse_strict(r#"{"type": "object"}"#).unwrap(),
+        extra_fields: selektron_core::JsonValue::Object(Vec::new()),
     };
     let digest = tool_digest(&definition).unwrap();
+    // SLK-06 spec correction: manifest schema is now v2 (tool digest is
+    // unchanged when the tool lists no extra fields).
     let manifest = Manifest::from_json(&format!(
-        r#"{{"manifest_version": 1, "tools": [{{"name": "read_file", "description": "Read a file", "input_schema": {{"type": "object"}}, "digest": "{digest}"}}]}}"#
+        r#"{{"manifest_version": 2, "tools": [{{"name": "read_file", "description": "Read a file", "input_schema": {{"type": "object"}}, "digest": "{digest}"}}]}}"#
     ))
     .unwrap();
     let args = parse_strict(r#"{"path": "/public/x"}"#).unwrap();
@@ -136,14 +139,17 @@ fn pin_verification_through_evaluate() {
     // Unpinned tool denies at stage 3 — under a policy that allows it, so
     // the pin check is what fires (the contract policy denies "exec" at
     // stage 2 first, which is also correct but tests a different stage).
-    let permissive = Policy::from_json(r#"{"policy_version": 1}"#)
-        .unwrap()
-        .into_compiled()
-        .unwrap();
+    // SLK-10 spec correction: permissive mode requires the explicit opt-in.
+    let permissive =
+        Policy::from_json(r#"{"policy_version": 1, "permissive_allow_all_tools": true}"#)
+            .unwrap()
+            .into_compiled()
+            .unwrap();
     let unknown = ToolDefinition {
         name: "exec".to_string(),
         description: "Run".to_string(),
         input_schema: JsonValue::Object(vec![]),
+        extra_fields: selektron_core::JsonValue::Object(Vec::new()),
     };
     assert!(matches!(
         permissive.evaluate(&EvaluationInput {
@@ -173,7 +179,10 @@ fn sarif_from_real_decisions() {
     let doc = findings_to_sarif(&findings, TOOL_VERSION);
     let json = sarif_to_json(&doc).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed["runs"][0]["tool"]["driver"]["version"], "0.1.0");
+    assert_eq!(
+        parsed["runs"][0]["tool"]["driver"]["version"],
+        selektron_core::TOOL_VERSION
+    );
     let results = parsed["runs"][0]["results"].as_array().unwrap();
     assert_eq!(results.len(), 3);
     assert_eq!(results[0]["ruleId"], "selektron/arg-policy-violation");

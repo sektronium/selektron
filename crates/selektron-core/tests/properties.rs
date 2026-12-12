@@ -77,7 +77,18 @@ fn arb_tool_rule() -> impl Strategy<Value = ToolRule> {
             arb_numeric_bound(),
             0..2,
         )),
+        // SLK-11: required selectors (union under compose).
+        prop::option::of(prop::collection::vec(selector_strategy(), 0..2)),
         prop::option::of(any::<bool>()),
+        // SLK-08: valid allowlist entries only (validate rejects internal).
+        prop::option::of(prop::collection::vec(
+            prop::sample::select(vec![
+                "example.com".to_string(),
+                "api.example.org".to_string(),
+                "1.1.1.1".to_string(),
+            ]),
+            0..3,
+        )),
         prop::option::of(any::<bool>()),
     )
         .prop_map(
@@ -86,7 +97,9 @@ fn arb_tool_rule() -> impl Strategy<Value = ToolRule> {
                 forbid_dotdot,
                 string_patterns,
                 numeric_bounds,
+                required_fields,
                 check_urls_for_ssrf,
+                allowed_hosts,
                 canonicalize_paths,
             )| {
                 ToolRule {
@@ -94,7 +107,9 @@ fn arb_tool_rule() -> impl Strategy<Value = ToolRule> {
                     forbid_dotdot,
                     string_patterns,
                     numeric_bounds,
+                    required_fields,
                     check_urls_for_ssrf,
+                    allowed_hosts,
                     canonicalize_paths,
                 }
             },
@@ -113,14 +128,19 @@ fn arb_policy() -> impl Strategy<Value = Policy> {
             ],
             0..2,
         )),
+        // SLK-10: vary the permissive opt-in so the lattice laws and
+        // monotonicity are checked over unconfigured deny-all and
+        // explicit-permissive policies too.
+        any::<bool>(),
     )
-        .prop_map(|(allow, deny, rules, reserved)| {
+        .prop_map(|(allow, deny, rules, reserved, permissive)| {
             Policy {
                 policy_version: 1,
                 allow_tools: allow.map(|s| s.into_iter().collect()),
                 deny_tools: deny.map(|s| s.into_iter().collect()),
                 tool_rules: if rules.is_empty() { None } else { Some(rules) },
                 reserved_keys: reserved.map(|s| s.into_iter().collect()),
+                permissive_allow_all_tools: permissive,
             }
             .normalize()
         })

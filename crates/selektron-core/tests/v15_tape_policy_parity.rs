@@ -46,9 +46,13 @@ fn assert_tape_dom_parity(
                 sanitized_args,
                 digest: d1,
             },
+            // SLK-17 spec correction: TapeVerdict::Allow now also carries
+            // `sanitized_args` bytes; the parity assertions below are
+            // strengthened to check them, not weakened.
             TapeVerdict::Allow {
                 digest: d2,
                 has_reserved_keys,
+                sanitized_args: tape_sanitized,
             },
         ) => {
             assert_eq!(d1, d2, "digest mismatch on Allow ({tool_name})");
@@ -61,6 +65,13 @@ fn assert_tape_dom_parity(
                 let manual = sanitize_args(&dom, &policy.policy().effective_reserved_keys());
                 assert_eq!(manual, sanitized_args);
             }
+            // SLK-17: tape Allow bytes are exactly the canonical DOM
+            // sanitized_args (reserved keys already removed).
+            assert_eq!(
+                tape_sanitized.as_str(),
+                selektron_core::canonicalize(&sanitized_args).unwrap(),
+                "tape sanitized bytes mismatch for {tool_name} {args_json}"
+            );
         }
         (
             Decision::Deny {
@@ -130,16 +141,19 @@ fn v15_evaluate_tape_exact_parity_across_all_5_stages_and_edge_cases() {
         name: "read_file".to_string(),
         description: "read".to_string(),
         input_schema: schema.clone(),
+        extra_fields: selektron_core::JsonValue::Object(Vec::new()),
     };
     let def_drifted = ToolDefinition {
         name: "read_file".to_string(),
         description: "tampered".to_string(),
         input_schema: schema.clone(),
+        extra_fields: selektron_core::JsonValue::Object(Vec::new()),
     };
     let d_read = tool_digest(&def_read).unwrap();
     let manifest = Manifest {
         manifest_version: MANIFEST_VERSION,
         tools: vec![pin_from_definition(&def_read, &d_read)],
+        surface: Default::default(),
     };
     let idx = manifest.index();
 

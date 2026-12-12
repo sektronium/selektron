@@ -23,7 +23,7 @@ use selektron_core::{
     audit::redact_tool_name,
     json::parse_strict,
     manifest::{pin_from_definition, tool_digest, Manifest, ToolDefinition},
-    policy::{CompiledPolicy, Decision, EvaluationInput, Policy},
+    policy::{CompiledPolicy, Decision, DenyKind, EvaluationInput, Policy},
 };
 
 /// Raw tool name carrying a secret, as in the verification report §4.
@@ -164,15 +164,19 @@ fn fv52_stage3_redacted_pin_already_matches() {
         name: RAW_NAME.to_string(),
         description: "Secret-named tool".to_string(),
         input_schema: parse_strict(r#"{"type": "object"}"#).unwrap(),
+        extra_fields: selektron_core::JsonValue::Object(Vec::new()),
     };
     let digest = tool_digest(&definition).unwrap();
     let pin = pin_from_definition(&definition, &digest);
     assert_eq!(pin.name, REDACTED_NAME);
     let manifest = Manifest {
-        manifest_version: 1,
+        // SLK-06 spec correction: manifest schema is now v2.
+        manifest_version: selektron_core::MANIFEST_VERSION,
         tools: vec![pin],
+        surface: Default::default(),
     };
-    let permissive = engine(r#"{"policy_version": 1}"#);
+    // SLK-10 spec correction: permissive mode requires the explicit opt-in.
+    let permissive = engine(r#"{"policy_version": 1, "permissive_allow_all_tools": true}"#);
     let args = parse_strict("{}").unwrap();
     match permissive.evaluate(&EvaluationInput {
         tool_name: RAW_NAME,
@@ -472,7 +476,16 @@ fn fv42_minimal_policy_fuzz_corpus() {
         };
         match eval(&e, tool, doc) {
             Decision::Deny { stage: 4, .. } => {}
-            other => panic!("fuzz bypass {tool} {doc} must deny at stage 4, got {other:?}"),
+            // Correção de spec SLK-07: entradas do corpus com colisão de
+            // caixa (ex. {"URL":...,"url":...}) agora negam antes, no
+            // estágio 1 com KeyCollision, em vez do estágio 4.
+            Decision::Deny {
+                stage: 1, reason, ..
+            } if reason.kind == DenyKind::KeyCollision => {}
+            other => panic!(
+                "fuzz bypass {tool} {doc} must deny at stage 4 (or stage 1 \
+                 KeyCollision, SLK-07), got {other:?}"
+            ),
         }
     }
 }

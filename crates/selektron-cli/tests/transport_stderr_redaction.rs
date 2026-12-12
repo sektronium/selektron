@@ -235,7 +235,12 @@ fn e5c_call_error_stderr_is_redacted() {
     assert_eq!(code1, 0, "E5c intake must exit 0, got {code1}: {stderr1}");
 
     let policy = dir.join("policy.json");
-    write_file(&policy, r#"{"policy_version": 1}"#);
+    // SLK-10 spec correction: the benign probe must be ALLOWed to be
+    // sent, which now requires the explicit permissive opt-in.
+    write_file(
+        &policy,
+        r#"{"policy_version": 1, "permissive_allow_all_tools": true}"#,
+    );
     let audit_out = dir.join("audit_callerr");
     let mut args = vec!["audit".to_string()];
     args.extend(server_args(&mock, &spec, "call_err"));
@@ -253,6 +258,10 @@ fn e5c_call_error_stderr_is_redacted() {
     args.push(audit_out.to_str().unwrap().to_string());
     args.push("--fail-on".to_string());
     args.push("never".to_string());
+    // SLK-03: passive by default; opt the tool in so the benign call is
+    // sent and its JSON-RPC error path is exercised.
+    args.push("--probe-tool".to_string());
+    args.push(raw_name.clone());
     let (code2, stdout2, stderr2) = run_cli(&args);
 
     assert_eq!(code2, 3, "E5c audit must exit 3, got {code2}: {stderr2}");

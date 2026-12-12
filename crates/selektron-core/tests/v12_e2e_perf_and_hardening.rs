@@ -109,11 +109,13 @@ fn v12_extract_host_policy_digest_manifest_index_and_sarif_fingerprint_parity() 
         name: "read_file".to_string(),
         description: "ok".to_string(),
         input_schema: parse_strict(r#"{"type":"object"}"#).unwrap(),
+        extra_fields: selektron_core::JsonValue::Object(Vec::new()),
     };
     let def_nfc = ToolDefinition {
         name: "caf\u{00E9}".to_string(),
         description: "ok".to_string(),
         input_schema: parse_strict(r#"{"type":"object"}"#).unwrap(),
+        extra_fields: selektron_core::JsonValue::Object(Vec::new()),
     };
     let d_ascii = tool_digest(&def_ascii).unwrap();
     let d_nfc = tool_digest(&def_nfc).unwrap();
@@ -123,6 +125,7 @@ fn v12_extract_host_policy_digest_manifest_index_and_sarif_fingerprint_parity() 
             pin_from_definition(&def_ascii, &d_ascii),
             pin_from_definition(&def_nfc, &d_nfc),
         ],
+        surface: Default::default(),
     };
     let idx = manifest.index();
     assert!(idx.contains_name("read_file"));

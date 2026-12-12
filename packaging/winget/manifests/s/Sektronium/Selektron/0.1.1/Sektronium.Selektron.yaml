@@ -1,0 +1,10 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.12.0.schema.json
+# BLOCKING PREREQUISITE: no Windows release binary exists yet.
+# Submit this manifest only after a release publishes
+# selektron-x86_64-pc-windows-msvc.zip (containing selektron.exe) and
+# replaces the placeholder InstallerSha256 with the real archive digest.
+PackageIdentifier: Sektronium.Selektron
+PackageVersion: 0.1.1
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.12.0

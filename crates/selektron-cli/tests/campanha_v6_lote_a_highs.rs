@@ -98,7 +98,13 @@ for line in sys.stdin:
         ])
         .output()
         .unwrap();
-    assert_eq!(s2.status.code(), Some(1), "audit must exit 1 on violations");
+    // SLK-04 spec correction: probe denials are policy self-test notes,
+    // not server findings, so a benign server under a strict policy exits 0.
+    assert_eq!(
+        s2.status.code(),
+        Some(0),
+        "audit must exit 0: denials are self-test notes"
+    );
 
     let decisions_raw = std::fs::read_to_string(out_dir.join("decisions.jsonl")).unwrap();
     let denied_count = decisions_raw
@@ -117,6 +123,12 @@ for line in sys.stdin:
         f_arr.len(),
         denied_count,
         "W4-HIGH-1 (R2): every denial across reader_a & reader_b must survive dedup (got {findings})"
+    );
+    assert!(
+        f_arr
+            .iter()
+            .all(|f| f["rule_id"] == "selektron/policy-self-test"),
+        "SLK-04: every denial must be a self-test note, not a server finding (got {findings})"
     );
 
     let sarif: Value =

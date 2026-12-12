@@ -14,6 +14,9 @@ untrusted-input boundaries in `selektron-core` and `selektron-ssrf`.
 | `fuzz_redact_secrets` | Totality + idempotence (`redact_secrets(&redact_secrets(s)) == redact_secrets(s)`) |
 | `fuzz_audit_markers` | Totality of `audit_tool_description` and `audit_tool_schema` |
 | `fuzz_path_traversal` | Totality of `path_traversal_reason` and `path_has_prefix` |
+| `fuzz_differential_serde` | External differential vs `serde_json` (unidirectional: strict parser accepts ⇒ `serde_json` accepts) |
+
+Seed corpora are versioned under `corpus/<target>/` (42 seeds / 8 targets). The CI fuzz job is prepared but not yet proven on a GitHub runner.
 
 ## Running locally
 

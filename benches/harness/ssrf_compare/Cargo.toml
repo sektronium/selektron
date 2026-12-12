@@ -1,6 +1,6 @@
 [package]
 name = "ssrf-compare"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 
 # Detached bench harness: classifies each line of a corpus file with the

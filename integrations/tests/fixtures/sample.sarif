@@ -1,0 +1,65 @@
+{
+    "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+    "runs": [
+        {
+            "results": [
+                {
+                    "level": "error",
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": {
+                                    "uri": "manifest.json"
+                                },
+                                "region": {
+                                    "startLine": 1
+                                }
+                            }
+                        }
+                    ],
+                    "message": {
+                        "text": "tool 'read_file' definition drifted from pin"
+                    },
+                    "partialFingerprints": {
+                        "selektron/v1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    },
+                    "ruleId": "selektron/tool-drift"
+                },
+                {
+                    "level": "warning",
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": {
+                                    "uri": "policy.json"
+                                },
+                                "region": {
+                                    "startLine": 3
+                                }
+                            }
+                        }
+                    ],
+                    "message": {
+                        "text": "probe URL resolves to 169.254.169.254 (non-public)"
+                    },
+                    "ruleId": "selektron/ssrf-blocked-ip"
+                }
+            ],
+            "tool": {
+                "driver": {
+                    "name": "selektron",
+                    "rules": [
+                        {
+                            "id": "selektron/tool-drift"
+                        },
+                        {
+                            "id": "selektron/ssrf-blocked-ip"
+                        }
+                    ],
+                    "version": "0.1.1"
+                }
+            }
+        }
+    ],
+    "version": "2.1.0"
+}

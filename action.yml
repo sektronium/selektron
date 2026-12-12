@@ -2,11 +2,19 @@
 #
 # Zero Python on the runner: downloads only the static musl binary plus
 # SHA256SUMS.txt from the release matching this Action's own ref,
-# verifies the SHA-256 hash locally, and runs the CLI.
+# verifies the SHA-256 hash and the OIDC build-provenance attestation
+# (SLK-14, fail-closed) locally, and runs the CLI.
 #
 # Name-agnostic: the release is resolved from github.action_repository /
 # github.action_ref, so a future rename of the repository does not require
-# rewriting the download logic.
+# rewriting the download logic. Accepted refs: short tag (v0.1.0),
+# refs/tags/v0.1.0, and the 40-hex commit SHA of a release tag (the pin
+# form `selektron hygiene` requires; the release tag is then derived
+# from the pinned tree's workspace version). Branch refs, empty refs,
+# and malformed tags/SHAs fail closed before any download. Resolution
+# lives in scripts/resolve-binary.sh so it can be smoke-tested offline
+# (scripts/smoke-action-ref.sh); it ships in the same pinned tree as
+# this file, so the two never drift apart.
 #
 # Inputs reach run: steps EXCLUSIVELY via env: — never interpolated into
 # run: blocks. Third-party Actions are not used by this file at all.
@@ -67,7 +75,7 @@ inputs:
     required: false
     default: "selektron"
   binary-path:
-    description: "Optional path to a locally built selektron binary. When set, release download and SHA256SUMS verification are skipped (intended for pre-release local CI demo only)."
+    description: "Optional path to a locally built selektron binary. When set, release download, SHA256SUMS verification and attestation verification are skipped (local testing only; selektron hygiene forbids this input in workflows)."
     required: false
     default: ""
 
@@ -89,36 +97,14 @@ runs:
         INPUT_BINARY_PATH: ${{ inputs.binary-path }}
         ACTION_REPOSITORY: ${{ github.action_repository }}
         ACTION_REF: ${{ github.action_ref }}
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
-        if [ -n "${INPUT_BINARY_PATH}" ]; then
-          # A-28 guard: binary-path intentionally bypasses release download and
-          # SHA256SUMS verification ONLY for pre-release local CI demos
-          # (audit-demo.yml). `selektron hygiene` forbids `binary-path:` in all
-          # other workflows; never set this input in production workflows.
-          if [ ! -x "${INPUT_BINARY_PATH}" ]; then
-            echo "::error::binary-path '${INPUT_BINARY_PATH}' is not an executable file."
-            exit 4
-          fi
-          echo "path=${INPUT_BINARY_PATH}" >> "${GITHUB_OUTPUT}"
-          exit 0
-        fi
-        # Release downloads only work when this Action is referenced by a
-        # tag (e.g. sektronium/selektron@v0.1.0). A branch ref has no
-        # matching release asset; fail closed instead of guessing a tag.
-        tag="${ACTION_REF#refs/tags/}"
-        if [ "${tag}" = "${ACTION_REF}" ]; then
-          echo "::error::This Action must be referenced by a release tag (e.g. sektronium/selektron@v0.1.0); ref '${ACTION_REF}' has no matching release. Use binary-path to point at a locally built binary instead."
-          exit 4
-        fi
-        bin_dir="${RUNNER_TEMP}/selektron-bin"
-        mkdir -p "${bin_dir}"
-        base_url="https://github.com/${ACTION_REPOSITORY}/releases/download/${tag}"
-        curl -fsSL -o "${bin_dir}/selektron-x86_64-unknown-linux-musl" "${base_url}/selektron-x86_64-unknown-linux-musl"
-        curl -fsSL -o "${bin_dir}/SHA256SUMS.txt" "${base_url}/SHA256SUMS.txt"
-        (cd "${bin_dir}" && grep -F " selektron-x86_64-unknown-linux-musl" SHA256SUMS.txt | sha256sum -c -)
-        chmod +x "${bin_dir}/selektron-x86_64-unknown-linux-musl"
-        echo "path=${bin_dir}/selektron-x86_64-unknown-linux-musl" >> "${GITHUB_OUTPUT}"
+        # Resolution/download/checksum logic (incl. the A-28 binary-path
+        # guard) lives in the pinned tree so it is smoke-testable offline:
+        # scripts/smoke-action-ref.sh. Inputs reach it via env: only.
+        "${ACTION_PATH}/scripts/resolve-binary.sh"
 
     - name: Run selektron
       id: run
@@ -141,7 +127,18 @@ runs:
         srv_pid=""
         cleanup() {
           if [ -n "${srv_pid}" ]; then
-            kill -TERM "${srv_pid}" 2>/dev/null || true
+            # SLK-02: the local server is spawned under setsid, so srv_pid
+            # is its session/process-group leader and "-srv_pid" names
+            # exactly that group (a fresh child pid cannot equal any
+            # pre-existing pgid, so no foreign group can be signalled).
+            # TERM the whole group so grandchildren die too, allow a
+            # grace period, then KILL whatever is left.
+            kill -TERM -- "-${srv_pid}" 2>/dev/null || true
+            for _ in $(seq 1 20); do
+              kill -0 -- "-${srv_pid}" 2>/dev/null || break
+              sleep 0.25
+            done
+            kill -KILL -- "-${srv_pid}" 2>/dev/null || true
             wait "${srv_pid}" 2>/dev/null || true
           fi
         }
@@ -170,7 +167,9 @@ runs:
           read -r -a server_cmd <<< "${INPUT_SERVER_COMMAND}"
           err_log="${RUNNER_TEMP}/selektron-local-server.stderr"
           # Capture first 64 KiB of stderr and drain the remainder to /dev/null so the server never receives SIGPIPE.
-          "${server_cmd[@]}" >/dev/null 2> >( { head -c 65536 > "${err_log}"; cat > /dev/null; } ) &
+          # SLK-02: setsid puts the server in its own session/process
+          # group (pgid == srv_pid) so cleanup can kill the whole tree.
+          setsid "${server_cmd[@]}" >/dev/null 2> >( { head -c 65536 > "${err_log}"; cat > /dev/null; } ) &
           srv_pid=$!
           ready=0
           for _ in $(seq 1 30); do

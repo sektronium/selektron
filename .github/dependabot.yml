@@ -1,0 +1,37 @@
+# Dependabot (SLK-14): automated dependency monitoring, reactivated
+# after the v0.1.0 removal recorded in CHANGELOG.md. The earlier
+# "zero-alert, zero-bot-noise" baseline left a yanked serde undetected
+# until cargo-deny was run by hand; monitoring is the point, noise is
+# bounded by grouping and a weekly cadence.
+#
+# Updates are proposals only: every PR must pass the full CI gate
+# (including cargo-deny) and maintainer review before merging. Action
+# pins stay full-length SHAs; Dependabot bumps the SHA and the version
+# comment together.
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    commit-message:
+      prefix: "deps(cargo)"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      actions-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    commit-message:
+      prefix: "deps(actions)"

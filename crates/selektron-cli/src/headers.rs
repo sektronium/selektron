@@ -76,6 +76,27 @@ impl RedactedHeader {
         })
     }
 
+    /// Wrap a header name + value read from a client config file. Applies
+    /// the same header-name and CR/LF/NUL validation as [`RedactedHeader::from_env`]
+    /// and never echoes the raw value in errors.
+    pub fn from_value(name: String, value: String) -> Result<Self, String> {
+        let trimmed = name.trim();
+        if !is_valid_header_name(trimmed) {
+            return Err(format!(
+                "mcp config header {name:?}: invalid HTTP header name"
+            ));
+        }
+        if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(format!(
+                "mcp config header {trimmed:?}: value contains forbidden CR/LF/NUL bytes"
+            ));
+        }
+        Ok(Self {
+            name: trimmed.to_string(),
+            value,
+        })
+    }
+
     /// The header name (not sensitive).
     #[must_use]
     pub fn name(&self) -> &str {

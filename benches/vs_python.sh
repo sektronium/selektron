@@ -31,10 +31,12 @@
 #   local copy + sha256sum -c of the release binary; the download leg is
 #   unmeasured and stated as such.
 #
-# Baseline sourcing: $SEKTRON_BASELINE if set (must be a v0.1.6 tree,
-# commit 57c5570 verified), else the known local clone, else a fresh
-# `git clone --depth 1 --branch v0.1.6`. The baseline is NEVER written to:
-# all baseline runs use a COPY in a temp dir.
+# Baseline sourcing (SLK-15): $SEKTRON_BASELINE must point at a local
+# sektron v0.1.6 tree (commit 57c5570 verified below). There is no clone
+# fallback and no author-local path: the sektron repo is not public
+# (404), so without the prerequisite this script fails immediately with
+# an explicit message instead of a clone error. The baseline is NEVER
+# written to: all baseline runs use a COPY in a temp dir.
 #
 # Exit 0 only if parity is 100% on the comparable gate (probe verdicts +
 # drift + single-IP SSRF corpus). Any mismatch exits 1 with the list.
@@ -66,16 +68,11 @@ log() { echo "[vs_python] $*"; }
 fail() { echo "[vs_python] ERROR: $*" >&2; exit 2; }
 
 # ---------------------------------------------------------------- baseline
-if [ -n "${SEKTRON_BASELINE:-}" ]; then
-    BASELINE_SRC="$SEKTRON_BASELINE"
-elif [ -d "$HOME/workspace/tools/analise-4-repos/clones/sektron" ]; then
-    BASELINE_SRC="$HOME/workspace/tools/analise-4-repos/clones/sektron"
-else
-    log "no local baseline; cloning sektron v0.1.6"
-    git clone --depth 1 --branch v0.1.6 https://github.com/sektronium/sektron "$WORK/sektron-clone"
-    BASELINE_SRC="$WORK/sektron-clone"
+if [ -z "${SEKTRON_BASELINE:-}" ]; then
+    fail "prerequisite missing: set SEKTRON_BASELINE to a local sektron v0.1.6 tree (commit $EXPECTED_COMMIT). The sektron repository is not public, so this benchmark cannot fetch the baseline for you."
 fi
-[ -d "$BASELINE_SRC" ] || fail "baseline not found: $BASELINE_SRC"
+BASELINE_SRC="$SEKTRON_BASELINE"
+[ -d "$BASELINE_SRC" ] || fail "prerequisite missing: SEKTRON_BASELINE is not a directory: $BASELINE_SRC"
 ACTUAL_COMMIT="$(git -C "$BASELINE_SRC" rev-parse HEAD 2>/dev/null || echo unknown)"
 [ "$ACTUAL_COMMIT" = "$EXPECTED_COMMIT" ] || fail "baseline commit $ACTUAL_COMMIT != expected $EXPECTED_COMMIT"
 log "baseline: $BASELINE_SRC @ $ACTUAL_COMMIT (v0.1.6)"

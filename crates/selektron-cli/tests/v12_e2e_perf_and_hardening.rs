@@ -119,6 +119,11 @@ fn v12_decisions_jsonl_alphabetical_keys_and_canonical_call_tool_audit() {
             out_dir.to_str().unwrap(),
             "--fail-on",
             "high",
+            // SLK-03: passive by default; opt read_file in so exactly its
+            // benign probe is sent (decisions are not ordered with it
+            // first: the first decision is fetch_url's, not opted in).
+            "--probe-tool",
+            "read_file",
         ])
         .output()
         .unwrap();
@@ -130,8 +135,35 @@ fn v12_decisions_jsonl_alphabetical_keys_and_canonical_call_tool_audit() {
         "decisions.jsonl keys must remain canonical alphabetical: {first_line}"
     );
     let parsed: serde_json::Value = serde_json::from_str(first_line).unwrap();
-    assert_eq!(parsed.get("called").and_then(|v| v.as_bool()), Some(true));
     assert!(parsed.get("tool").is_some());
     assert!(parsed.get("sanitized_removed_reserved").is_some());
+    // SLK-03 spec correction: passive by default, opt-in per tool. Of
+    // all decisions, exactly one may be a sent call — the benign
+    // probe of the opted-in read_file; every other decision (including
+    // fetch_url's benign probe and all exploit probes) is local-only.
+    let decisions: Vec<serde_json::Value> = jsonl
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let called: Vec<&serde_json::Value> = decisions
+        .iter()
+        .filter(|d| d.get("called").and_then(|v| v.as_bool()) == Some(true))
+        .collect();
+    assert_eq!(called.len(), 1, "exactly one sent call expected: {jsonl}");
+    assert_eq!(
+        called[0].get("tool").and_then(|v| v.as_str()),
+        Some("read_file")
+    );
+    assert_eq!(
+        called[0].get("probe").and_then(|v| v.as_str()),
+        Some("benign")
+    );
+    assert!(
+        decisions
+            .iter()
+            .all(|d| d.get("called").and_then(|v| v.as_bool()).is_some()),
+        "every decision must carry an explicit called flag: {jsonl}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

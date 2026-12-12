@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.12.0.schema.json
+PackageIdentifier: Sektronium.Selektron
+PackageVersion: 0.1.1
+PackageLocale: en-US
+Publisher: sektronium
+PublisherUrl: https://github.com/sektronium
+PackageName: selektron
+PackageUrl: https://github.com/sektronium/selektron
+License: Apache-2.0
+LicenseUrl: https://github.com/sektronium/selektron/blob/main/LICENSE
+ShortDescription: Deterministic MCP audit, policy containment and SSRF protection
+Description: >-
+  Single static Rust binary that audits an MCP server, pins tool definitions
+  by SHA-256 digest, re-checks the pin before and after every probed call,
+  and enforces a policy on tool arguments. Anything ambiguous fails closed.
+Moniker: selektron
+Tags:
+  - mcp
+  - security
+  - audit
+  - ssrf
+  - cli
+ReleaseNotesUrl: https://github.com/sektronium/selektron/releases/tag/v0.1.1
+ManifestType: defaultLocale
+ManifestVersion: 1.12.0

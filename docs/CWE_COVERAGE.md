@@ -1,4 +1,7 @@
-# selektron — Public MCP Vulnerability & CWE Coverage Matrix
+# selektron — Public MCP Vulnerability-Class & CWE Coverage Matrix
+
+> Renamed from `CVE_COVERAGE.md` (SLK-19): this matrix maps vulnerability
+> **classes** to CWEs and claims no individual CVE identifiers.
 
 This matrix documents how `selektron v0.1.0` handles public Model Context
 Protocol (MCP) vulnerability classes under a strict three-state contract:

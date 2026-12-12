@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "selektron"
+version = "0.1.1"
+description = "Deterministic MCP audit, policy containment and SSRF protection — wrapper that downloads the static musl binary from the GitHub release and verifies its SHA-256"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+keywords = ["mcp", "security", "audit", "ssrf", "cli"]
+classifiers = [
+  "Environment :: Console",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Topic :: Security",
+]
+
+[project.urls]
+Homepage = "https://github.com/sektronium/selektron"
+Repository = "https://github.com/sektronium/selektron"
+
+[project.scripts]
+selektron = "selektron_bin.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/selektron_bin"]

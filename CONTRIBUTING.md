@@ -31,8 +31,10 @@ crates, zero `unsafe`, no async runtime, and no Python in the GitHub Action.
 - **`#![forbid(unsafe_code)]`** in every crate.
 - **No panics in production code:** `clippy::unwrap_used`, `clippy::expect_used`,
   and `clippy::panic` are denied workspace-wide (test modules are exempt).
-- **Zero-dependency `#![no_std]` SSRF core:** `selektron-ssrf` takes zero
-  external dependencies and performs no heap allocation or I/O.
+- **`#![no_std]` SSRF core (1/3 crates):** only `selektron-ssrf` is
+  `#![no_std]`; it is a thin re-export of `netlatch-ip` (single source, path
+  dependency in this sandbox tree) and performs no heap allocation or I/O.
+  `selektron-core` (depends on `jsonlatch`) and `selektron-cli` use `std`.
 - **No async runtime:** blocking `std` I/O and synchronous `ureq` + `rustls` only.
 - **MSRV `1.88`:** avoid syntax or standard-library features newer than Rust `1.88`.
 - **Fail closed:** every malformed, ambiguous, or out-of-bounds input yields

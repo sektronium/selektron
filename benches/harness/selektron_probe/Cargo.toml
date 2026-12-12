@@ -1,6 +1,6 @@
 [package]
 name = "selektron-probe"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 
 # Detached bench harness: NOT a workspace member (exactly 3 crates in the

@@ -6,7 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "selektron command-line interface: intake, audit, ssrf, hygiene over stdio, Streamable HTTP and Legacy HTTP+SSE MCP transports"
+description = "selektron command-line interface: intake, audit, wrap, replay, serve, client-config, ssrf, hygiene over stdio, Streamable HTTP and Legacy HTTP+SSE MCP transports"
+keywords = ["mcp", "security", "audit", "cli", "ssrf"]
+categories = ["command-line-utilities", "cryptography"]
+readme = "../../README.md"
 
 [dependencies]
 selektron-core = { path = "../selektron-core" }
@@ -14,7 +17,14 @@ selektron-ssrf = { path = "../selektron-ssrf" }
 clap = { version = "4", features = ["derive"] }
 # Sync HTTP only (no tokio/async anywhere). `tls` is the rustls backend;
 # native-tls is deliberately not used.
-ureq = { version = "2", default-features = false, features = ["tls"] }
+ureq = { version = "2", default-features = false, features = ["tls", "proxy-from-env"] }
+# SLK-18 --cacert: rustls/webpki-roots/base64/rustls-pki-types are already
+# in the tree via ureq's `tls` feature; these are direct edges only, no
+# new crates enter the lockfile.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+rustls-pki-types = "1"
+base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

@@ -1,0 +1,87 @@
+# selektron on GitLab CI — copy into your project (or `include:` this file
+# and override the variables). The audit is dry-run by default: zero probe
+# calls are sent unless SELEKTRON_SEND_PROBES=1.
+#
+# Reports:
+#   * codequality (Code Climate JSON) — works on every GitLab tier; the
+#     SARIF -> codequality conversion is done by
+#     integrations/ci/sarif_to_codequality.py (python3 stdlib).
+#   * sarif (artifacts:reports:sarif) — GitLab Ultimate only, GA in
+#     GitLab 19.2 (introduced 18.11 behind a flag). Manual job below;
+#     GitLab ingests SARIF only when the job succeeds, so that job
+#     captures the exit code instead of propagating it. The gating job
+#     is `selektron-audit`, never the SARIF-ingestion job.
+#
+# Prerequisites in the audited repo: policy.json + manifest.json
+# (manifest from `selektron intake`), and the MCP server runnable in CI.
+
+stages: [test]
+
+variables:
+  SELEKTRON_VERSION: "0.1.1"
+  SELEKTRON_REPO: "sektronium/selektron"
+  SELEKTRON_POLICY: "policy.json"
+  SELEKTRON_MANIFEST: "manifest.json"
+  SELEKTRON_OUT: "selektron-out"
+  SELEKTRON_FAIL_ON: "high"
+  SELEKTRON_SEND_PROBES: "0"
+  # Set exactly one transport in your project CI/CD variables or below:
+  # SELEKTRON_SERVER_COMMAND: "./my-mcp-server"
+  # SELEKTRON_SERVER_URL: "http://127.0.0.1:8080/mcp"
+
+.selektron-base:
+  stage: test
+  image: debian:12-slim
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends curl ca-certificates python3
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# Gating job: exit code is the CLI's (0 ok, 1 findings, 2 drift,
+# 3 transport, 4 config). Artifacts upload even on failure.
+selektron-audit:
+  extends: .selektron-base
+  variables:
+    SELEKTRON_EMIT_CODEQUALITY: "1"
+    SELEKTRON_EMIT_JUNIT: "1"
+  script:
+    - sh integrations/ci/selektron-ci.sh
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - selektron-out/results.sarif
+      - selektron-out/findings.json
+      - selektron-out/decisions.jsonl
+      - selektron-out/report.md
+      - selektron-out/junit.xml
+    reports:
+      codequality: selektron-out/gl-code-quality-report.json
+      junit: selektron-out/junit.xml
+
+# Optional, GitLab Ultimate >= 19.2: native SARIF ingestion into the
+# Security tab / vulnerability report. Manual so it never double-runs
+# the audit by default and never gates (ingestion requires job success).
+selektron-sarif-ultimate:
+  extends: .selektron-base
+  rules:
+    - when: manual
+      allow_failure: true
+  script:
+    - |
+      set +e
+      sh integrations/ci/selektron-ci.sh
+      rc=$?
+      echo "selektron exit ${rc} (1=findings 2=drift 3=transport 4=config);"
+      echo "job succeeds on purpose so GitLab ingests the SARIF report."
+      exit 0
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - selektron-out/results.sarif
+      - selektron-out/report.md
+    reports:
+      sarif: selektron-out/results.sarif

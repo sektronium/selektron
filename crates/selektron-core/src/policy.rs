@@ -11,9 +11,19 @@
 //! 1. Envelope/structural limits: the arguments must be a JSON object
 //!    (parsed strictly beforehand by [`crate::json::parse_strict`], which
 //!    enforces the depth cap and the payload cap).
-//! 2. Tool allowlist/denylist.
+//! 2. Tool allowlist/denylist. A policy configuring no gate at all
+//!    (no `allow_tools`, empty/absent `deny_tools` and `tool_rules`)
+//!    denies every tool here unless it carries the explicit
+//!    `permissive_allow_all_tools` opt-in (SLK-10: denial at evaluation
+//!    time, not a load error, so evaluation stays total). Denylist and
+//!    `tool_rules` keys match case/confusable/separator-folded name
+//!    variants; the allowlist stays exact and fail-closed.
 //! 3. Pin integrity: SHA-256 canonical digest of the active tool definition
-//!    vs the manifest, when both are supplied.
+//!    vs the manifest, when both are supplied. The low-level
+//!    [`CompiledPolicy`] entry points keep that historical contract for
+//!    compatibility; embedders should use [`EvaluatorBuilder`], which
+//!    refuses to build without a manifest or an explicit pin opt-out
+//!    (SLK-17), so stage 3 is never skipped silently.
 //! 4. Structural constraints + path confinement + SSRF checks on URL/host
 //!    fields.
 //! 5. Numeric bounds (inclusive) + linear regex validation.
@@ -186,14 +196,43 @@ fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
 pub fn is_path_field_name(key: &str) -> bool {
     let trimmed = normalize_field_key_clean(key);
     let trimmed = trimmed.as_ref();
-    if trimmed.eq_ignore_ascii_case("targets") {
+    if trimmed.eq_ignore_ascii_case("targets")
+        || trimmed.eq_ignore_ascii_case("empath")
+        || trimmed.eq_ignore_ascii_case("sympath")
+        || trimmed.eq_ignore_ascii_case("telepath")
+        || trimmed.eq_ignore_ascii_case("empaths")
+        || trimmed.eq_ignore_ascii_case("sympaths")
+        || trimmed.eq_ignore_ascii_case("telepaths")
+    {
         return false;
     }
-    PATH_FIELD_NAMES
+    if PATH_FIELD_NAMES
         .iter()
         .any(|name| trimmed.eq_ignore_ascii_case(name))
         || ends_with_ignore_ascii_case(trimmed, "path")
         || ends_with_ignore_ascii_case(trimmed, "paths")
+        || ends_with_ignore_ascii_case(trimmed, "dirname")
+        || ends_with_ignore_ascii_case(trimmed, "dirnames")
+        || ends_with_ignore_ascii_case(trimmed, "foldername")
+        || ends_with_ignore_ascii_case(trimmed, "foldernames")
+        || ends_with_ignore_ascii_case(trimmed, "directoryname")
+        || ends_with_ignore_ascii_case(trimmed, "directorynames")
+        || ends_with_ignore_ascii_case(trimmed, "parentdirs")
+        || ends_with_ignore_ascii_case(trimmed, "basedirs")
+        || ends_with_ignore_ascii_case(trimmed, "rootdirs")
+        || ends_with_ignore_ascii_case(trimmed, "homedirs")
+        || ends_with_ignore_ascii_case(trimmed, "dir_name")
+        || ends_with_ignore_ascii_case(trimmed, "folder_name")
+        || ends_with_ignore_ascii_case(trimmed, "directory_name")
+        || ends_with_ignore_ascii_case(trimmed, "_dir")
+        || ends_with_ignore_ascii_case(trimmed, "_dirs")
+        || ends_with_ignore_ascii_case(trimmed, "_directory")
+        || ends_with_ignore_ascii_case(trimmed, "_folder")
+        || ends_with_ignore_ascii_case(trimmed, "_file")
+    {
+        return true;
+    }
+    false
 }
 
 /// Choose a deterministic probe string guaranteed NOT to match `pattern`
@@ -222,6 +261,9 @@ pub fn pick_non_matching_regex_probe(pattern: &str) -> &'static str {
 pub fn is_url_field_name(key: &str) -> bool {
     let trimmed = normalize_field_key_clean(key);
     let trimmed = trimmed.as_ref();
+    if trimmed.eq_ignore_ascii_case("curl") {
+        return false;
+    }
     URL_FIELD_NAMES
         .iter()
         .any(|name| trimmed.eq_ignore_ascii_case(name))
@@ -230,8 +272,13 @@ pub fn is_url_field_name(key: &str) -> bool {
         || ends_with_ignore_ascii_case(trimmed, "uri")
         || ends_with_ignore_ascii_case(trimmed, "uris")
         || ends_with_ignore_ascii_case(trimmed, "endpoint")
+        || ends_with_ignore_ascii_case(trimmed, "endpoints")
         || ends_with_ignore_ascii_case(trimmed, "host")
         || ends_with_ignore_ascii_case(trimmed, "hostname")
+        || ends_with_ignore_ascii_case(trimmed, "hostnames")
+        || ends_with_ignore_ascii_case(trimmed, "webhook")
+        || ends_with_ignore_ascii_case(trimmed, "callback")
+        || ends_with_ignore_ascii_case(trimmed, "href")
 }
 
 #[inline]
@@ -241,6 +288,191 @@ fn is_loopback_hostname(host: &str) -> bool {
         || host.eq_ignore_ascii_case("ip6-loopback")
         || host.eq_ignore_ascii_case("localhost.localdomain")
         || ends_with_ignore_ascii_case(host, ".localhost")
+}
+
+/// Strip leading whitespace / invisible format characters (FW-SSRF-01):
+/// WHATWG URL parsing ignores leading C0/space and downstream resolvers
+/// strip format chars, so `" http://127.0.0.1/"` and `"<ZWSP>http://…"`
+/// must classify exactly like the bare URL instead of escaping the check.
+fn strip_leading_url_noise(s: &str) -> &str {
+    s.trim_start_matches(|c: char| c.is_whitespace() || is_forbidden_format_char(c))
+}
+
+/// SLK-08: known internal / metadata DNS names. The core gate never
+/// resolves DNS (in a tool argument the *server* resolves), so a name
+/// that is internal by construction must be denied lexically, after host
+/// normalization (case, trailing dot, percent-decoding, UTS46/fullwidth/
+/// circled-letter folding — all applied by `normalize_ssrf_host_cow`
+/// before this runs). Returns the denial reason, or `None` for a name
+/// that is not internal by construction. A public-looking name can still
+/// resolve to an internal address on the server; only
+/// `ToolRule::allowed_hosts` (the principal path) bounds that, and even
+/// an allowlisted name can rebind — see `docs/LIMITS.md`.
+fn internal_dns_name_reason(host: &str) -> Option<&'static str> {
+    if host.contains(':') {
+        return None; // IPv6 literal: classified by `classify`, not by name.
+    }
+    const EXACT: &[&str] = &[
+        "metadata",
+        "metadata.google",
+        "instance-data",
+        "instance-data-compute",
+        // Wildcard-DNS services that resolve to loopback by construction.
+        "localtest.me",
+        "lvh.me",
+        "traefik.me",
+    ];
+    if EXACT.iter().any(|name| host.eq_ignore_ascii_case(name)) {
+        return Some("targets a cloud metadata or loopback-service hostname");
+    }
+    // Suffixes that never name a public host: cloud/Kubernetes service
+    // discovery (`.internal`, `.svc`, `.cluster.local`), mDNS/link-local
+    // naming (`.local`), common intranet zones, Consul, infrastructure
+    // (`.arpa`), RFC 2606 reserved TLDs (`.invalid`, `.test`), and
+    // subdomains of the loopback wildcard-DNS services above.
+    const SUFFIXES: &[&str] = &[
+        ".internal",
+        ".local",
+        ".svc",
+        ".cluster.local",
+        ".corp",
+        ".lan",
+        ".intranet",
+        ".private",
+        ".localdomain",
+        ".consul",
+        ".arpa",
+        ".invalid",
+        ".test",
+        ".localtest.me",
+        ".lvh.me",
+        ".traefik.me",
+    ];
+    if SUFFIXES
+        .iter()
+        .any(|sfx| ends_with_ignore_ascii_case(host, sfx))
+    {
+        return Some("targets an internal DNS suffix");
+    }
+    // Embedded IPv4 in a subdomain (`169.254.169.254.nip.io`,
+    // `127.0.0.1.sslip.io`, dashed `127-0-0-1.nip.io`, or a single
+    // inet_aton integer label under a wildcard-DNS service): the name
+    // encodes the address the server will connect to.
+    if host.bytes().any(|b| b.is_ascii_digit()) {
+        let labels: Vec<&str> = host.split('.').collect();
+        for window in labels.windows(4) {
+            if window.iter().all(|l| is_numeric_label(l)) {
+                let quad = window.join(".");
+                if let Some(ip) = parse_ip_lenient(&quad) {
+                    if !classify(&ip).is_public() || is_known_metadata_ip(&ip) {
+                        return Some("embeds a non-public IP address in a subdomain");
+                    }
+                }
+            }
+        }
+        for label in &labels {
+            let dashed: Vec<&str> = label.split('-').collect();
+            if dashed.len() == 4 && dashed.iter().all(|l| is_numeric_label(l)) {
+                let quad = dashed.join(".");
+                if let Some(ip) = parse_ip_lenient(&quad) {
+                    if !classify(&ip).is_public() || is_known_metadata_ip(&ip) {
+                        return Some("embeds a non-public IP address in a subdomain");
+                    }
+                }
+            }
+        }
+        const WILDCARD_DNS: &[&str] = &[".nip.io", ".sslip.io", ".xip.io"];
+        if WILDCARD_DNS
+            .iter()
+            .any(|svc| ends_with_ignore_ascii_case(host, svc))
+        {
+            if let Some(first) = labels.first() {
+                let first_ips = [
+                    parse_ip_lenient(first),
+                    selektron_ssrf::parse_ipv4_decimal(first).map(std::net::IpAddr::V4),
+                ];
+                for ip in first_ips.into_iter().flatten() {
+                    if !classify(&ip).is_public() || is_known_metadata_ip(&ip) {
+                        return Some("embeds a non-public IP address in a subdomain");
+                    }
+                }
+            }
+        }
+    }
+    // A single-label hostname has no public DNS meaning; it resolves via
+    // the server's search domains / hosts file (e.g. `redis`, `db`).
+    // Exception: a numeric single label in inet_aton form (`134744072`,
+    // `0x08080808`, `030070000001`) is an IP literal, not a DNS name —
+    // classify the address first (public ALLOW / non-public DENY by the
+    // caller's `classify` check, consistent with the generic-key path);
+    // the single-label rule applies only to non-numeric names.
+    if !host.contains('.') && parse_ip_lenient(host).is_none() {
+        return Some(SINGLE_LABEL_REASON);
+    }
+    None
+}
+
+/// Public-looking addresses that are cloud-internal by assignment:
+/// Azure WireServer / host-agent endpoint `168.63.129.16`.
+fn is_known_metadata_ip(ip: &std::net::IpAddr) -> bool {
+    matches!(ip, std::net::IpAddr::V4(v4) if v4.octets() == [168, 63, 129, 16])
+}
+
+/// FW-SSRF-01: single-integer inet_aton form (`2130706433`, `0x7f000001`,
+/// `017700000001`). Only the full 32-bit form counts (value ≥ 2^24, i.e.
+/// first octet ≥ 1): shorter pure numbers (`42`, `2026`, `12345`,
+/// `1000000`) are ordinary data under a generic key and must not become
+/// false positives, while every acceptance bypass is a full-width form.
+/// Trade-off, documented: a benign ≥8-digit decimal / hex string that
+/// happens to encode a non-public address is denied under an SSRF rule.
+fn single_integer_inet_aton(s: &str) -> Option<std::net::IpAddr> {
+    let is_form = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        s.len() >= 8 && s.bytes().all(|b| b.is_ascii_digit())
+    };
+    if !is_form {
+        return None;
+    }
+    let ip = parse_ip_lenient(s)?;
+    match ip {
+        std::net::IpAddr::V4(v4) if u32::from(v4) >= 0x0100_0000 => Some(ip),
+        _ => None,
+    }
+}
+
+/// SLK-08: validate + canonicalize one `allowed_hosts` entry. Entries are
+/// bare hosts (no scheme/port/path/userinfo/wildcard); internal, metadata
+/// and non-public entries are policy errors, never silently inert.
+fn normalize_allowed_host(entry: &str) -> Result<String, &'static str> {
+    if entry.is_empty()
+        || entry.contains(['/', '?', '#', '@', '*', '\\'])
+        || entry.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err("must be a bare hostname or IP literal (no scheme/port/path/wildcard)");
+    }
+    let raw = match entry.strip_prefix('[').and_then(|e| e.strip_suffix(']')) {
+        Some(inner) => inner,
+        None if entry.contains(':') && entry.parse::<std::net::Ipv6Addr>().is_err() => {
+            return Err("must be a bare hostname or IP literal (no scheme/port/path/wildcard)");
+        }
+        None => entry,
+    };
+    let normalized = normalize_ssrf_host_cow(raw)?;
+    let normalized = normalized.as_ref();
+    if is_loopback_hostname(normalized) || internal_dns_name_reason(normalized).is_some() {
+        return Err("is an internal/metadata hostname and can never be allowlisted (SLK-08)");
+    }
+    if let Some(ip) = parse_ip_lenient(normalized) {
+        if !classify(&ip).is_public() || is_known_metadata_ip(&ip) {
+            return Err("is a non-public address and can never be allowlisted (SLK-08)");
+        }
+        return Ok(ip.to_string());
+    }
+    if looks_like_numeric_host(normalized) {
+        return Err("is an ambiguous numeric host");
+    }
+    Ok(normalized.to_ascii_lowercase())
 }
 
 fn looks_like_url_or_host(s: &str) -> bool {
@@ -256,8 +488,15 @@ fn looks_like_url_or_host(s: &str) -> bool {
 /// O(1) prefix-bounded URL/host detector for values under non-URL keys (pure
 /// path keys or generic keys like `data`/`callback` — W2-H-1, W5-A, W6-HIGH-1,
 /// W1-MEDIUM-1). Never scans megabyte prose blobs and never triggers on normal
-/// filenames or bare numbers.
-fn looks_like_unlabeled_url(s: &str) -> bool {
+/// filenames or bare numbers. FW-SSRF-01: leading whitespace/format chars are
+/// ignored before scheme detection, and the single-integer inet_aton forms
+/// (`2130706433`, `0x7f000001`, `017700000001`) count as hosts. SLK-08:
+/// internal DNS names count too. `strict_allowlist` (an `allowed_hosts`
+/// allowlist is configured) additionally treats any bare dotted DNS name as
+/// a host, so the allowlist cannot be bypassed via a generic key; without an
+/// allowlist a bare public name (`example.com`) stays ordinary data.
+fn looks_like_unlabeled_url(s: &str, strict_allowlist: bool) -> bool {
+    let s = strip_leading_url_noise(s);
     if s.is_empty() {
         return false;
     }
@@ -290,13 +529,53 @@ fn looks_like_unlabeled_url(s: &str) -> bool {
         if is_loopback_hostname(norm) {
             return true;
         }
+        // Internal names are distinctive enough (`.internal`, `.svc`,
+        // metadata, embedded IP) to trigger under any key — except a
+        // bare single label, which is ordinary data here (`metadata`
+        // and `instance-data` are exact-listed and do trigger).
+        if let Some(reason) = internal_dns_name_reason(norm) {
+            if norm.contains('.') || reason != SINGLE_LABEL_REASON {
+                return true;
+            }
+        }
+        if let Some(ip) = single_integer_inet_aton(norm) {
+            return !classify(&ip).is_public() || is_known_metadata_ip(&ip) || strict_allowlist;
+        }
         if (norm.contains('.') || norm.contains(':') || norm.eq_ignore_ascii_case("0x"))
-            && parse_ip_lenient(norm).is_some_and(|ip| !classify(&ip).is_public())
+            && parse_ip_lenient(norm).is_some_and(|ip| {
+                !classify(&ip).is_public() || is_known_metadata_ip(&ip) || strict_allowlist
+            })
         {
+            return true;
+        }
+        if strict_allowlist && looks_like_bare_dns_name(norm) {
             return true;
         }
     }
     false
+}
+
+const SINGLE_LABEL_REASON: &str = "targets a single-label (search-domain) hostname";
+
+/// Bare dotted DNS name (`api.example.org`): labels of alphanumerics,
+/// `-`/`_`, alphabetic TLD of length ≥ 2. Used only under an
+/// `allowed_hosts` allowlist (SLK-08), where strictness is opted into.
+fn looks_like_bare_dns_name(s: &str) -> bool {
+    let mut labels = s.split('.').peekable();
+    let mut count = 0usize;
+    let mut last = "";
+    for label in &mut labels {
+        if label.is_empty()
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return false;
+        }
+        count += 1;
+        last = label;
+    }
+    count >= 2 && last.len() >= 2 && last.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
 /// Extract the path component of a URL with `://` (after authority, before `?`/`#`),
@@ -345,13 +624,69 @@ fn canonical_tool_lookup_key(name: &str) -> Cow<'_, str> {
     Cow::Owned(cleaned.trim().to_string())
 }
 
+/// Restrictive lookup key for `deny_tools` and `tool_rules` entries
+/// (SLK-10): on top of [`canonical_tool_lookup_key`] (NFC, format-char
+/// stripping, edge-whitespace trim), fold case, fullwidth/UTS46 forms and
+/// common Cyrillic/Greek/Turkish confusables to Latin, and drop `_`, `-`
+/// and interior whitespace separators. So `Exec`, `EXEC`, fullwidth
+/// `ｅｘｅｃ` and Cyrillic `eхec` all hit a `deny_tools: ["exec"]` entry, and
+/// `Read_File`, `read-file`, `readFile` and `READ_FILE` all hit a
+/// `tool_rules.read_file` entry. This folding is deliberately NOT applied
+/// to `allow_tools`: the allowlist stays exact (modulo the pre-existing
+/// canonical key) and fail-closed, so folding can only ever add denials
+/// or rule applications, never permissions. Over-merging distinct names
+/// that differ only by case/separator/confusable is accepted in the
+/// restrictive direction.
+fn restrictive_tool_lookup_key(name: &str) -> String {
+    let canonical = canonical_tool_lookup_key(name);
+    let mut out = String::with_capacity(canonical.len());
+    for c in canonical.chars() {
+        if c == '_' || c == '-' || c.is_whitespace() {
+            continue;
+        }
+        if let Some(folded) = uts46_fold_char(c) {
+            for fc in folded.chars() {
+                if fc != '_' && fc != '-' && !fc.is_whitespace() {
+                    out.extend(fc.to_lowercase());
+                }
+            }
+            continue;
+        }
+        // Common Cyrillic/Greek/Turkish visual confusables of Latin letters
+        // (same family the audit marker folder folds, W5-E).
+        let folded = match c {
+            '\u{0430}' | '\u{0410}' | '\u{03B1}' | '\u{0391}' => 'a',
+            '\u{0432}' | '\u{0412}' | '\u{0392}' => 'b',
+            '\u{0441}' | '\u{0421}' => 'c',
+            '\u{0435}' | '\u{0415}' | '\u{03B5}' | '\u{0395}' => 'e',
+            '\u{043D}' | '\u{041D}' | '\u{0397}' => 'h',
+            '\u{0456}' | '\u{0406}' | '\u{0131}' | '\u{0130}' | '\u{03B9}' | '\u{0399}' => 'i',
+            '\u{0458}' | '\u{0408}' => 'j',
+            '\u{043A}' | '\u{041A}' | '\u{03BA}' | '\u{039A}' => 'k',
+            '\u{043C}' | '\u{041C}' | '\u{039C}' => 'm',
+            '\u{039D}' => 'n',
+            '\u{043E}' | '\u{041E}' | '\u{03BF}' | '\u{039F}' => 'o',
+            '\u{0440}' | '\u{0420}' | '\u{03C1}' | '\u{03A1}' => 'p',
+            '\u{0455}' | '\u{0405}' => 's',
+            '\u{0442}' | '\u{0422}' | '\u{03C4}' | '\u{03A4}' => 't',
+            '\u{0443}' | '\u{0423}' | '\u{03C5}' => 'y',
+            '\u{0445}' | '\u{0425}' | '\u{03C7}' | '\u{03A7}' => 'x',
+            '\u{0396}' => 'z',
+            other => other,
+        };
+        out.extend(folded.to_lowercase());
+    }
+    out
+}
+
 fn policy_name_matches(entry: &str, tool_name: &str, redacted_name: &str) -> bool {
     if entry == tool_name || entry == redacted_name {
         return true;
     }
-    let norm_entry = canonical_tool_lookup_key(entry);
-    norm_entry == canonical_tool_lookup_key(tool_name)
-        || norm_entry == canonical_tool_lookup_key(redacted_name)
+    // SLK-10: restrictive entries (tool_rules keys) match folded variants.
+    let norm_entry = restrictive_tool_lookup_key(entry);
+    norm_entry == restrictive_tool_lookup_key(tool_name)
+        || norm_entry == restrictive_tool_lookup_key(redacted_name)
 }
 
 /// Maximum allowed array index in a deep selector (prevents OOM allocation
@@ -396,6 +731,30 @@ impl NumericBound {
         value >= self.min && value <= self.max
     }
 
+    /// Exact containment for a big-integer literal (SLK-11): compares the
+    /// decimal integer text against the endpoints without routing the
+    /// value through `f64`, so `9007199254740993` (2^53+1) is not
+    /// rounded down to a `max` of 2^53. An integer `v` satisfies
+    /// `v >= min` iff `v >= ceil(min)` and `v <= max` iff
+    /// `v <= floor(max)`; both endpoint roundings are integral `f64`s
+    /// compared digit-by-digit against the literal. Malformed text and
+    /// non-finite endpoints contain nothing (fail-closed).
+    #[must_use]
+    pub fn contains_bigint(&self, text: &str) -> bool {
+        if !self.min.is_finite() || !self.max.is_finite() || self.is_empty() {
+            return false;
+        }
+        match (
+            cmp_int_text_to_integral_f64(text, self.min.ceil()),
+            cmp_int_text_to_integral_f64(text, self.max.floor()),
+        ) {
+            (Some(ge), Some(le)) => {
+                ge != std::cmp::Ordering::Less && le != std::cmp::Ordering::Greater
+            }
+            _ => false,
+        }
+    }
+
     /// `true` iff the interval is empty (`min > max`). Empty intervals only
     /// arise from composing disjoint bounds; they deny every value and
     /// cannot be reloaded from JSON (load-time validation rejects them).
@@ -415,6 +774,58 @@ impl NumericBound {
     }
 }
 
+/// Compare a decimal integer literal (`-?digits`, as produced by the
+/// strict JSON parser for `BigInt`) with an integral finite `f64`
+/// exactly (SLK-11). The `f64` endpoint is rendered with `{:.0}`, which
+/// prints its exact integer value in decimal; the comparison is then
+/// sign, then digit-count, then lexicographic — no `f64` conversion of
+/// the literal ever happens. Returns `None` for malformed text or a
+/// non-finite/non-integral endpoint.
+fn cmp_int_text_to_integral_f64(text: &str, endpoint: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if !endpoint.is_finite() || endpoint.fract() != 0.0 {
+        return None;
+    }
+    let (neg, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let digits = digits.trim_start_matches('0');
+    let value_sign = if digits.is_empty() {
+        0
+    } else if neg {
+        -1
+    } else {
+        1
+    };
+    let endpoint_sign = if endpoint == 0.0 {
+        0
+    } else if endpoint < 0.0 {
+        -1
+    } else {
+        1
+    };
+    if value_sign != endpoint_sign {
+        return Some(value_sign.cmp(&endpoint_sign));
+    }
+    if value_sign == 0 {
+        return Some(Ordering::Equal);
+    }
+    let endpoint_digits = format!("{:.0}", endpoint.abs());
+    let magnitude = digits
+        .len()
+        .cmp(&endpoint_digits.len())
+        .then_with(|| digits.cmp(endpoint_digits.as_str()));
+    Some(if value_sign < 0 {
+        magnitude.reverse()
+    } else {
+        magnitude
+    })
+}
+
 /// Per-tool argument rules.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -432,14 +843,43 @@ pub struct ToolRule {
     /// full match) applied to string arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub string_patterns: Option<BTreeMap<String, String>>,
-    /// Deep selector → inclusive numeric bound.
+    /// Deep selector → inclusive numeric bound. Selectors may use the
+    /// `[*]` wildcard segment (e.g. `items[*].qty`), applying the bound
+    /// to every array element (SLK-11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub numeric_bounds: Option<BTreeMap<String, NumericBound>>,
+    /// Selectors that must resolve to a value (SLK-11). A required
+    /// selector that is absent — including a `[*]` selector over an
+    /// absent/empty array or an element missing the field — denies at
+    /// stage 5 with [`DenyKind::MissingRequired`]. Without this list, a
+    /// selector addressing a missing field is skipped (optional field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_fields: Option<Vec<String>>,
     /// When `true`, URL/host fields are checked against the SSRF
-    /// classifier (IP literals and `localhost` only; DNS names cannot be
-    /// resolved offline and are left to the transport layer).
+    /// classifier: non-public IP literals (incl. inet_aton forms),
+    /// `localhost`, and internal/metadata DNS names (SLK-08:
+    /// `metadata.google.internal`, `.internal`/`.local`/`.svc`/
+    /// `.cluster.local` suffixes, wildcard-DNS loopback services,
+    /// IPs embedded in subdomains, single-label hostnames). The gate
+    /// never resolves DNS — in a tool argument the server resolves —
+    /// so a public-looking name can still resolve to an internal
+    /// address there; [`ToolRule::allowed_hosts`] is the principal
+    /// bound on that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_urls_for_ssrf: Option<bool>,
+    /// Per-tool allowlist of URL hosts (SLK-08, principal path): exact
+    /// hostnames/IPs after normalization (case, trailing dot, UTS46
+    /// folding); subdomains are NOT implied. `None` = no allowlist
+    /// (internal-name/IP denylist above still applies); `Some([])` =
+    /// no host allowed. Presence implies the SSRF check even without
+    /// `check_urls_for_ssrf`. Internal/metadata/non-public entries are
+    /// rejected at policy load, and the denylist wins over the
+    /// allowlist at evaluation. Caveat, without ambiguity: an
+    /// allowlisted DNS name can still resolve (or rebind) to an
+    /// internal address on the server, because this gate does not
+    /// resolve DNS; pinning/resolution checks belong to the transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_hosts: Option<Vec<String>>,
     /// When `true`, paths confined by `path_prefixes` are also resolved via
     /// filesystem canonicalization and verified with `Path::starts_with`
     /// against each canonicalized root, blocking symlink escapes (D-5 / PDF §3.4).
@@ -453,20 +893,37 @@ pub struct ToolRule {
 pub struct Policy {
     /// Must be [`POLICY_VERSION`].
     pub policy_version: u32,
-    /// Tools allowed to run. Absent = all tools allowed except
-    /// `deny_tools`. An empty list allows nothing.
+    /// Tools allowed to run, matched exactly (fail-closed: case/separator
+    /// variants of a listed name are NOT allowed, SLK-10). Absent = no
+    /// allowlist gate; tools are then gated only by `deny_tools` /
+    /// `tool_rules` — unless the policy configures no gate at all, in
+    /// which case every tool is denied at stage 2 unless
+    /// `permissive_allow_all_tools` is explicitly set (SLK-10). An empty
+    /// list allows nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_tools: Option<Vec<String>>,
-    /// Tools always denied (denylist wins over the allowlist).
+    /// Tools always denied (denylist wins over the allowlist). Entries
+    /// match case/confusable/separator-folded variants of the tool name
+    /// (SLK-10), so `Exec` cannot evade a `deny_tools: ["exec"]` entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deny_tools: Option<Vec<String>>,
-    /// Per-tool argument rules.
+    /// Per-tool argument rules. Keys match case/confusable/separator-
+    /// folded variants of the tool name (SLK-10), so `readFile` cannot
+    /// evade a `tool_rules.read_file` entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_rules: Option<BTreeMap<String, ToolRule>>,
     /// Control keys stripped from arguments before execution (anti-smuggling).
     /// Absent = [`DEFAULT_RESERVED_KEYS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserved_keys: Option<Vec<String>>,
+    /// Explicit, noisy permissive opt-in (SLK-10). A policy that
+    /// configures no `allow_tools`, no non-empty `deny_tools` and no
+    /// non-empty `tool_rules` denies every tool at stage 2 by default;
+    /// setting this to `true` is the ONLY way to get the old
+    /// allow-everything behaviour from such a policy. It never overrides
+    /// a configured allowlist, denylist or tool rule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub permissive_allow_all_tools: bool,
 }
 
 impl Default for Policy {
@@ -477,14 +934,19 @@ impl Default for Policy {
             deny_tools: None,
             tool_rules: None,
             reserved_keys: None,
+            // SLK-10: the programmatic default is fail-closed (deny-all
+            // at stage 2), never silently permissive.
+            permissive_allow_all_tools: false,
         }
     }
 }
 
 /// Validate a deep selector: dot-separated segments; each segment is a field
-/// name (`[A-Za-z0-9_-]+`) followed by zero or more `[<digits>]` indices
-/// (e.g. `config.targets[0].path`, `[0].name`). The empty selector selects
-/// the root value.
+/// name (`[A-Za-z0-9_-]+`) followed by zero or more `[<digits>]` indices or
+/// `[*]` wildcards (e.g. `config.targets[0].path`, `items[*].qty`,
+/// `[0].name`). The empty selector selects the root value. Anything else
+/// (`[]`, `[**]`, `[-1]`, oversized indices, empty segments) is rejected
+/// at policy load, never silently ignored (SLK-11).
 fn validate_selector(selector: &str) -> Result<(), CoreError> {
     if selector.is_empty() {
         return Ok(());
@@ -499,8 +961,17 @@ fn validate_selector(selector: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Stack-resident array index list for selector segments (V15-PERF: zero heap
-/// allocation for up to 4 bracket indices per segment, e.g. `matrix[0][1]`).
+/// One bracket step in a selector segment: a fixed array index or the
+/// `[*]` wildcard applying the rest of the selector to every element
+/// (SLK-11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelIndex {
+    Index(usize),
+    Wildcard,
+}
+
+/// Stack-resident index list (V15-PERF: zero heap allocation for up to 4
+/// entries).
 struct SmallIndices {
     inline: [usize; 4],
     inline_len: usize,
@@ -528,12 +999,49 @@ impl SmallIndices {
     }
 
     #[inline]
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.inline[..self.inline_len]
+            .iter()
+            .copied()
+            .chain(self.overflow.iter().copied())
+    }
+}
+
+/// Stack-resident selector-step list for selector segments (zero heap
+/// allocation for up to 4 bracket steps per segment, e.g. `matrix[0][*]`).
+struct SmallSelIndices {
+    inline: [SelIndex; 4],
+    inline_len: usize,
+    overflow: Vec<SelIndex>,
+}
+
+impl SmallSelIndices {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [SelIndex::Wildcard; 4],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, idx: SelIndex) {
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = idx;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(idx);
+        }
+    }
+
+    #[inline]
     fn is_empty(&self) -> bool {
         self.inline_len == 0
     }
 
     #[inline]
-    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+    fn iter(&self) -> impl Iterator<Item = SelIndex> + '_ {
         self.inline[..self.inline_len]
             .iter()
             .copied()
@@ -544,7 +1052,7 @@ impl SmallIndices {
 /// Zero-allocation parser for one selector segment into `(field_name, indices)`
 /// (V15-PERF). Returns `None` for malformed segments.
 #[inline]
-fn parse_segment_ref(segment: &str) -> Option<(&str, SmallIndices)> {
+fn parse_segment_ref(segment: &str) -> Option<(&str, SmallSelIndices)> {
     if segment.is_empty() {
         return None;
     }
@@ -556,7 +1064,7 @@ fn parse_segment_ref(segment: &str) -> Option<(&str, SmallIndices)> {
     {
         return None;
     }
-    let mut indices = SmallIndices::new();
+    let mut indices = SmallSelIndices::new();
     let mut rest = &segment[name_end..];
     while !rest.is_empty() {
         if !rest.starts_with('[') {
@@ -564,14 +1072,18 @@ fn parse_segment_ref(segment: &str) -> Option<(&str, SmallIndices)> {
         }
         let close = rest.find(']')?;
         let digits = &rest[1..close];
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
+        if digits == "*" {
+            indices.push(SelIndex::Wildcard);
+        } else {
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let idx = digits.parse::<usize>().ok()?;
+            if idx > MAX_SELECTOR_INDEX {
+                return None;
+            }
+            indices.push(SelIndex::Index(idx));
         }
-        let idx = digits.parse::<usize>().ok()?;
-        if idx > MAX_SELECTOR_INDEX {
-            return None;
-        }
-        indices.push(idx);
         rest = &rest[close + 1..];
     }
     if name.is_empty() && indices.is_empty() {
@@ -581,13 +1093,20 @@ fn parse_segment_ref(segment: &str) -> Option<(&str, SmallIndices)> {
 }
 
 #[inline]
-fn parse_segment(segment: &str) -> Option<(String, Vec<usize>)> {
+fn parse_segment(segment: &str) -> Option<(String, Vec<SelIndex>)> {
     let (name, indices) = parse_segment_ref(segment)?;
     Some((name.to_string(), indices.iter().collect()))
 }
 
+/// `true` iff the selector contains a `[*]` wildcard step.
+fn selector_has_wildcard(selector: &str) -> bool {
+    selector.contains("[*]")
+}
+
 /// Walk a deep selector into a JSON value with zero heap allocations on clean
 /// selectors (V15-PERF). Returns `None` when the path does not exist.
+/// A `[*]` wildcard selector has no single value and returns `None` here;
+/// stage 5 evaluates wildcards against every element (SLK-11).
 #[must_use]
 pub fn select<'a>(value: &'a JsonValue, selector: &str) -> Option<&'a JsonValue> {
     if selector.is_empty() {
@@ -652,15 +1171,85 @@ pub fn select<'a>(value: &'a JsonValue, selector: &str) -> Option<&'a JsonValue>
             }
         }
         for index in indices.iter() {
-            match current {
-                JsonValue::Array(items) => {
-                    current = items.get(index)?;
+            match (current, index) {
+                (JsonValue::Array(items), SelIndex::Index(i)) => {
+                    current = items.get(i)?;
                 }
                 _ => return None,
             }
         }
     }
     Some(current)
+}
+
+/// Resolve a selector to every value it addresses (SLK-11): `[*]` fans
+/// out over all array elements; other steps behave exactly like
+/// [`select`]. Returns `(values, missing)` where `missing` counts
+/// branches that failed to resolve (absent key, index out of range,
+/// non-container where a container was addressed, or `[*]` over an
+/// empty array). Stage 5 checks every value; `missing > 0` only denies
+/// when the selector is listed in `required_fields`.
+fn select_all<'a>(value: &'a JsonValue, selector: &str) -> (Vec<&'a JsonValue>, usize) {
+    if selector.is_empty() {
+        return (vec![value], 0);
+    }
+    // No literal dotted-key preference here (unlike `select`): a literal
+    // `items[*].qty` key must not shadow the real array elements.
+    let mut frontier: Vec<&JsonValue> = vec![value];
+    let mut missing = 0usize;
+    for segment in selector.split('.') {
+        let Some((name, indices)) = parse_segment_ref(segment) else {
+            return (Vec::new(), missing + 1);
+        };
+        if !name.is_empty() {
+            let name_clean = normalize_field_key_clean(name);
+            let mut next: Vec<&JsonValue> = Vec::new();
+            for current in frontier {
+                match current {
+                    JsonValue::Object(entries) => {
+                        match entries.iter().find(|(k, _)| {
+                            k.as_str() == name
+                                || normalize_field_key_clean(k)
+                                    .as_ref()
+                                    .eq_ignore_ascii_case(name_clean.as_ref())
+                        }) {
+                            Some((_, v)) => next.push(v),
+                            None => missing += 1,
+                        }
+                    }
+                    _ => missing += 1,
+                }
+            }
+            frontier = next;
+            if frontier.is_empty() {
+                return (frontier, missing);
+            }
+        }
+        for index in indices.iter() {
+            let mut next: Vec<&JsonValue> = Vec::new();
+            for current in frontier {
+                match (current, index) {
+                    (JsonValue::Array(items), SelIndex::Index(i)) => match items.get(i) {
+                        Some(v) => next.push(v),
+                        None => missing += 1,
+                    },
+                    (JsonValue::Array(items), SelIndex::Wildcard) => {
+                        if items.is_empty() {
+                            missing += 1;
+                        } else {
+                            next.extend(items.iter());
+                        }
+                    }
+                    _ => missing += 1,
+                }
+            }
+            frontier = next;
+            if frontier.is_empty() {
+                return (frontier, missing);
+            }
+        }
+    }
+    (frontier, missing)
 }
 
 /// Zero-allocation selector lookup directly over a flat [`JsonTape`] (V15-PERF),
@@ -673,32 +1262,7 @@ fn select_tape(nodes: &[TapeNode<'_>], selector: &str) -> Option<usize> {
         return Some(0);
     }
     let find_obj_child = |obj_idx: usize, needle: &str, exact_only: bool| -> Option<usize> {
-        let TapeNode::Object { end_idx, .. } = nodes.get(obj_idx)? else {
-            return None;
-        };
-        let end = (*end_idx).min(nodes.len());
-        let needle_clean = normalize_field_key_clean(needle);
-        let mut cur = obj_idx + 1;
-        while cur < end {
-            let key = match nodes.get(cur) {
-                Some(TapeNode::String(k)) => k.as_ref(),
-                _ => break,
-            };
-            let val_idx = cur + 1;
-            let matched = if exact_only {
-                normalize_field_key_clean(key).as_ref() == needle_clean.as_ref()
-            } else {
-                key == needle
-                    || normalize_field_key_clean(key)
-                        .as_ref()
-                        .eq_ignore_ascii_case(needle_clean.as_ref())
-            };
-            if matched {
-                return Some(val_idx);
-            }
-            cur = next_tape_sibling(nodes, val_idx);
-        }
-        None
+        tape_find_obj_child(nodes, obj_idx, needle, exact_only)
     };
 
     let sel_bytes = selector.as_bytes();
@@ -723,6 +1287,9 @@ fn select_tape(nodes: &[TapeNode<'_>], selector: &str) -> Option<usize> {
             current = find_obj_child(current, name, false)?;
         }
         for index in indices.iter() {
+            let SelIndex::Index(index) = index else {
+                return None;
+            };
             let TapeNode::Array { len, end_idx } = nodes.get(current)? else {
                 return None;
             };
@@ -741,6 +1308,244 @@ fn select_tape(nodes: &[TapeNode<'_>], selector: &str) -> Option<usize> {
         }
     }
     Some(current)
+}
+
+/// Find the value node index for `needle` in the tape object at
+/// `obj_idx`, with the same key matching as [`select`] (exact, or
+/// format-stripped ASCII case-insensitive unless `exact_only`).
+fn tape_find_obj_child(
+    nodes: &[TapeNode<'_>],
+    obj_idx: usize,
+    needle: &str,
+    exact_only: bool,
+) -> Option<usize> {
+    let TapeNode::Object { end_idx, .. } = nodes.get(obj_idx)? else {
+        return None;
+    };
+    let end = (*end_idx).min(nodes.len());
+    let needle_clean = normalize_field_key_clean(needle);
+    let mut cur = obj_idx + 1;
+    while cur < end {
+        let key = match nodes.get(cur) {
+            Some(TapeNode::String(k)) => k.as_ref(),
+            _ => break,
+        };
+        let val_idx = cur + 1;
+        let matched = if exact_only {
+            normalize_field_key_clean(key).as_ref() == needle_clean.as_ref()
+        } else {
+            key == needle
+                || normalize_field_key_clean(key)
+                    .as_ref()
+                    .eq_ignore_ascii_case(needle_clean.as_ref())
+        };
+        if matched {
+            return Some(val_idx);
+        }
+        cur = next_tape_sibling(nodes, val_idx);
+    }
+    None
+}
+
+/// Tape counterpart of [`select_all`] (SLK-11): every addressed node
+/// index plus the count of branches that failed to resolve.
+fn select_all_tape(nodes: &[TapeNode<'_>], selector: &str) -> (Vec<usize>, usize) {
+    if nodes.is_empty() {
+        return (Vec::new(), 1);
+    }
+    if selector.is_empty() {
+        return (vec![0], 0);
+    }
+    let mut frontier: Vec<usize> = vec![0];
+    let mut missing = 0usize;
+    for segment in selector.split('.') {
+        let Some((name, indices)) = parse_segment_ref(segment) else {
+            return (Vec::new(), missing + 1);
+        };
+        if !name.is_empty() {
+            let mut next: Vec<usize> = Vec::new();
+            for current in frontier {
+                match tape_find_obj_child(nodes, current, name, false) {
+                    Some(v) => next.push(v),
+                    None => missing += 1,
+                }
+            }
+            frontier = next;
+            if frontier.is_empty() {
+                return (frontier, missing);
+            }
+        }
+        for index in indices.iter() {
+            let mut next: Vec<usize> = Vec::new();
+            for current in frontier {
+                match (nodes.get(current), index) {
+                    (Some(TapeNode::Array { len, end_idx }), SelIndex::Index(i)) => {
+                        if i >= *len {
+                            missing += 1;
+                        } else {
+                            let end = (*end_idx).min(nodes.len());
+                            let mut cur = current + 1;
+                            let mut ok = true;
+                            for _ in 0..i {
+                                cur = next_tape_sibling(nodes, cur);
+                                if cur >= end {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                next.push(cur);
+                            } else {
+                                missing += 1;
+                            }
+                        }
+                    }
+                    (Some(TapeNode::Array { len, end_idx }), SelIndex::Wildcard) => {
+                        if *len == 0 {
+                            missing += 1;
+                        } else {
+                            let end = (*end_idx).min(nodes.len());
+                            let mut cur = current + 1;
+                            for _ in 0..*len {
+                                if cur >= end {
+                                    break;
+                                }
+                                next.push(cur);
+                                cur = next_tape_sibling(nodes, cur);
+                            }
+                        }
+                    }
+                    _ => missing += 1,
+                }
+            }
+            frontier = next;
+            if frontier.is_empty() {
+                return (frontier, missing);
+            }
+        }
+    }
+    (frontier, missing)
+}
+
+/// Collision-normal form of an object key (SLK-07): NFC, fullwidth/UTS46
+/// folding (the same fold applied to URL hosts), stripping of whitespace
+/// and invisible format characters (ZWSP and friends, as in
+/// `normalize_field_key_clean`), then Unicode case-folding. Two keys in
+/// one object with the same normal form are ambiguous to any downstream
+/// consumer that resolves fields case-insensitively or after such
+/// normalization (e.g. Go/.NET JSON binding), so stage 1 denies them
+/// fail-closed instead of validating only the first match. Zero-alloc
+/// borrow for already-normal clean lowercase ASCII keys.
+fn collision_key(key: &str) -> Cow<'_, str> {
+    if key
+        .bytes()
+        .all(|b| b > 0x20 && b < 0x7f && !b.is_ascii_uppercase())
+    {
+        return Cow::Borrowed(key);
+    }
+    let nfc = normalize_nfc(key);
+    let folded = fold_host_unicode(nfc.as_ref());
+    let mut out = String::with_capacity(folded.len());
+    for c in folded.chars() {
+        if c.is_whitespace() || is_forbidden_format_char(c) {
+            continue;
+        }
+        if c == '\u{03c2}' {
+            // Greek final sigma case-folds to sigma.
+            out.push('\u{03c3}');
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Find the first pair of keys in any object (any nesting level) whose
+/// [`collision_key`] normal forms collide (SLK-07). Exact duplicates
+/// report [`DenyKind::DuplicateKey`]; distinct-but-colliding keys report
+/// [`DenyKind::KeyCollision`].
+fn find_key_collision_dom(value: &JsonValue) -> Option<(DenyKind, String)> {
+    match value {
+        JsonValue::Object(entries) => {
+            if entries.len() >= 2 {
+                let mut seen: HashMap<Cow<'_, str>, &str> = HashMap::with_capacity(entries.len());
+                for (key, _) in entries {
+                    let normal = collision_key(key);
+                    if let Some(prev) = seen.get(normal.as_ref()) {
+                        let kind = if *prev == key.as_str() {
+                            DenyKind::DuplicateKey
+                        } else {
+                            DenyKind::KeyCollision
+                        };
+                        return Some((
+                            kind,
+                            format!(
+                                "object keys {prev:?} and {key:?} collide after case-fold/normalization"
+                            ),
+                        ));
+                    }
+                    seen.insert(normal, key.as_str());
+                }
+            }
+            entries.iter().find_map(|(_, v)| find_key_collision_dom(v))
+        }
+        JsonValue::Array(items) => items.iter().find_map(find_key_collision_dom),
+        _ => None,
+    }
+}
+
+/// Tape counterpart of [`find_key_collision_dom`] (SLK-07).
+fn find_key_collision_tape(nodes: &[TapeNode<'_>], idx: usize) -> Option<(DenyKind, String)> {
+    match nodes.get(idx)? {
+        TapeNode::Object { end_idx, .. } => {
+            let end = (*end_idx).min(nodes.len());
+            let mut seen: HashMap<Cow<'_, str>, &str> = HashMap::new();
+            let mut cur = idx + 1;
+            let mut children: Vec<usize> = Vec::new();
+            while cur < end {
+                let key = match nodes.get(cur) {
+                    Some(TapeNode::String(k)) => k.as_ref(),
+                    _ => break,
+                };
+                let val_idx = cur + 1;
+                let normal = collision_key(key);
+                if let Some(prev) = seen.get(normal.as_ref()) {
+                    let kind = if *prev == key {
+                        DenyKind::DuplicateKey
+                    } else {
+                        DenyKind::KeyCollision
+                    };
+                    return Some((
+                        kind,
+                        format!(
+                            "object keys {prev:?} and {key:?} collide after case-fold/normalization"
+                        ),
+                    ));
+                }
+                seen.insert(normal, key);
+                children.push(val_idx);
+                cur = next_tape_sibling(nodes, val_idx);
+            }
+            children
+                .into_iter()
+                .find_map(|child| find_key_collision_tape(nodes, child))
+        }
+        TapeNode::Array { len, end_idx } => {
+            let end = (*end_idx).min(nodes.len());
+            let mut cur = idx + 1;
+            for _ in 0..*len {
+                if cur >= end {
+                    break;
+                }
+                if let Some(hit) = find_key_collision_tape(nodes, cur) {
+                    return Some(hit);
+                }
+                cur = next_tape_sibling(nodes, cur);
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 impl Policy {
@@ -853,6 +1658,25 @@ impl Policy {
                         // them for policy files; see its doc comment.
                     }
                 }
+                if let Some(hosts) = &rule.allowed_hosts {
+                    for host in hosts {
+                        normalize_allowed_host(host).map_err(|reason| {
+                            CoreError::Policy(format!(
+                                "tool {tool:?} allowed_hosts entry {host:?} {reason}"
+                            ))
+                        })?;
+                    }
+                }
+                if let Some(required) = &rule.required_fields {
+                    for selector in required {
+                        if selector.is_empty() {
+                            return Err(CoreError::Policy(format!(
+                                "tool {tool:?} has an empty required_fields selector"
+                            )));
+                        }
+                        validate_selector(selector)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -894,6 +1718,26 @@ impl Policy {
                 if let Some(prefixes) = &mut rule.path_prefixes {
                     *prefixes = normalize_prefix_list(std::mem::take(prefixes));
                 }
+                if let Some(required) = &mut rule.required_fields {
+                    required.sort();
+                    required.dedup();
+                    if required.is_empty() {
+                        rule.required_fields = None;
+                    }
+                }
+                if let Some(hosts) = &mut rule.allowed_hosts {
+                    // SLK-08: canonical form (lowercase, no trailing dot,
+                    // canonical IP) so compose/intersection and matching
+                    // compare like with like. Invalid entries are kept
+                    // verbatim here and rejected by `validate`.
+                    for host in hosts.iter_mut() {
+                        if let Ok(canonical) = normalize_allowed_host(host) {
+                            *host = canonical;
+                        }
+                    }
+                    hosts.sort();
+                    hosts.dedup();
+                }
             }
         }
         out
@@ -901,51 +1745,54 @@ impl Policy {
 
     /// Return the effective [`ToolRule`] for `tool_name`, matching by the raw
     /// tool name, its deterministic redacted pin form (`redact_tool_name`,
-    /// F-V5-2 / Item 5), and NFC-canonical equivalents (W5-D). When multiple
-    /// entries match in `tool_rules`, they are merged via the policy lattice
-    /// (`merge_rules`).
+    /// F-V5-2 / Item 5), NFC-canonical equivalents (W5-D), and
+    /// case/confusable/separator-folded variants (SLK-10: `readFile`,
+    /// `read-file` and `READ_FILE` all resolve a `read_file` entry).
+    /// When multiple entries match in `tool_rules`, they are merged via
+    /// the policy lattice (`merge_rules`).
     #[must_use]
     pub fn effective_tool_rule(&self, tool_name: &str) -> Option<ToolRule> {
         let rules = self.tool_rules.as_ref()?;
         let safe_name = redact_tool_name(tool_name);
         let mut merged: Option<ToolRule> = None;
-        if let Some(rule) = rules.get(tool_name) {
-            merged = Some(rule.clone());
-        }
-        if safe_name != tool_name {
-            if let Some(rule) = rules.get(&safe_name) {
+        for (k, rule) in rules {
+            if policy_name_matches(k, tool_name, &safe_name) {
                 merged = Some(match merged {
                     Some(prev) => merge_rules(&prev, rule),
                     None => rule.clone(),
                 });
             }
         }
-        if !tool_name.is_ascii() || rules.keys().any(|k| !k.is_ascii()) {
-            let norm_raw = normalize_nfc(tool_name);
-            let norm_safe = normalize_nfc(&safe_name);
-            for (k, rule) in rules {
-                if k == tool_name || k == &safe_name {
-                    continue;
-                }
-                let nk = normalize_nfc(k);
-                if nk == norm_raw || nk == norm_safe {
-                    merged = Some(match merged {
-                        Some(prev) => merge_rules(&prev, rule),
-                        None => rule.clone(),
-                    });
-                }
-            }
-        }
         merged
     }
 
-    /// Returns `true` when the policy configures no `allow_tools`, no
-    /// `deny_tools`, and no `tool_rules` (W4-MED-2 permissive-policy check).
+    /// Returns `true` when the policy configures no tool gate at all: no
+    /// `allow_tools`, no non-empty `deny_tools`, and no non-empty
+    /// `tool_rules` (SLK-10). Such a policy denies every tool at stage 2
+    /// unless `permissive_allow_all_tools` is explicitly set.
+    #[must_use]
+    pub fn has_no_tool_gates(&self) -> bool {
+        self.allow_tools.is_none()
+            && self.deny_tools.as_ref().is_none_or(|l| l.is_empty())
+            && self.tool_rules.as_ref().is_none_or(|m| m.is_empty())
+    }
+
+    /// Returns `true` when the policy is permissive-empty: no tool gates
+    /// configured AND the explicit `permissive_allow_all_tools` opt-in is
+    /// set, so every tool is allowed (W4-MED-2 warning check; since
+    /// SLK-10 an unconfigured policy without the opt-in is deny-all,
+    /// not permissive).
     #[must_use]
     pub fn is_permissive_empty(&self) -> bool {
-        self.allow_tools.is_none()
-            && self.deny_tools.is_none()
-            && self.tool_rules.as_ref().is_none_or(|m| m.is_empty())
+        self.has_no_tool_gates() && self.permissive_allow_all_tools
+    }
+
+    /// Returns `true` when the policy configures no tool gate and does
+    /// not carry the permissive opt-in, so evaluation denies every tool
+    /// at stage 2 (SLK-10 fail-closed default).
+    #[must_use]
+    pub fn is_unconfigured_deny_all(&self) -> bool {
+        self.has_no_tool_gates() && !self.permissive_allow_all_tools
     }
 
     /// The effective reserved keys: the policy's list, or
@@ -967,15 +1814,29 @@ impl Policy {
     /// See the module docs for the per-field join rules.
     #[must_use]
     pub fn compose(&self, other: &Self) -> Self {
+        // SLK-10: the permissive opt-in survives composition only when
+        // BOTH sides opted in (AND), and an unconfigured deny-all policy
+        // composed with anything else stays deny-all — represented as an
+        // explicit empty allowlist so the join can never turn a DENY
+        // into an ALLOW (lattice monotonicity). Two unconfigured
+        // deny-all policies compose to an unconfigured deny-all policy.
+        let one_unconfigured_deny_all =
+            self.is_unconfigured_deny_all() ^ other.is_unconfigured_deny_all();
         let mut out = Policy {
             policy_version: POLICY_VERSION,
-            allow_tools: intersect_allow(self.allow_tools.as_deref(), other.allow_tools.as_deref()),
+            allow_tools: if one_unconfigured_deny_all {
+                Some(Vec::new())
+            } else {
+                intersect_allow(self.allow_tools.as_deref(), other.allow_tools.as_deref())
+            },
             deny_tools: union_lists(self.deny_tools.as_deref(), other.deny_tools.as_deref()),
             tool_rules: None,
             reserved_keys: union_lists(
                 self.reserved_keys.as_deref(),
                 other.reserved_keys.as_deref(),
             ),
+            permissive_allow_all_tools: self.permissive_allow_all_tools
+                && other.permissive_allow_all_tools,
         };
         let mut rules: BTreeMap<String, ToolRule> = BTreeMap::new();
         if let Some(own) = &self.tool_rules {
@@ -1199,12 +2060,39 @@ fn merge_rules(a: &ToolRule, b: &ToolRule) -> ToolRule {
         (false, false) => None,
         _ => Some(true),
     };
+    // SLK-08: host allowlists intersect (`None` = universe), like
+    // `allow_tools`; composing can only shrink the permitted hosts.
+    let allowed_hosts = match (&a.allowed_hosts, &b.allowed_hosts) {
+        (None, None) => None,
+        (Some(x), None) => Some(x.clone()),
+        (None, Some(y)) => Some(y.clone()),
+        (Some(x), Some(y)) => {
+            let canon = |hosts: &[String]| -> Vec<String> {
+                hosts
+                    .iter()
+                    .map(|h| normalize_allowed_host(h).unwrap_or_else(|_| h.clone()))
+                    .collect()
+            };
+            let y_canon = canon(y);
+            let mut out: Vec<String> = canon(x)
+                .into_iter()
+                .filter(|h| y_canon.contains(h))
+                .collect();
+            out.sort();
+            out.dedup();
+            Some(out)
+        }
+    };
+    // SLK-11: required selectors union (more restrictive wins).
+    let required_fields = union_lists(a.required_fields.as_deref(), b.required_fields.as_deref());
     ToolRule {
         path_prefixes,
         forbid_dotdot,
         string_patterns,
         numeric_bounds,
+        required_fields,
         check_urls_for_ssrf,
+        allowed_hosts,
         canonicalize_paths,
     }
 }
@@ -1221,6 +2109,9 @@ pub enum DenyKind {
     InvalidJson,
     /// Duplicate key in the arguments object (stage 1).
     DuplicateKey,
+    /// Two distinct keys in one object collide after case-fold and
+    /// fullwidth/format normalization (stage 1, SLK-07).
+    KeyCollision,
     /// Arguments exceed the JSON depth cap (stage 1).
     DepthExceeded,
     /// Payload exceeds the 4 MiB cap (stage 1).
@@ -1244,6 +2135,9 @@ pub enum DenyKind {
     NumericBound,
     /// A string value does not match its pattern (stage 5).
     RegexMismatch,
+    /// A selector listed in `required_fields` does not resolve to a
+    /// value (stage 5, SLK-11).
+    MissingRequired,
     /// A URL/host field resolves to a non-public address (stage 4).
     SsrfBlocked,
     /// The policy itself is invalid (bad regex, bad bound, ...).
@@ -1314,13 +2208,60 @@ impl Decision {
     }
 }
 
-/// Zero-DOM outcome of [`CompiledPolicy::evaluate_tape`] (V15-PERF).
+/// Forwardable argument bytes with every reserved control key removed
+/// (SLK-17).
 ///
-/// Allows high-QPS proxies and embedded gateways to enforce all five policy
-/// stages directly on a borrowed [`JsonTape`] without materializing an owned
-/// [`JsonValue`] tree. When `has_reserved_keys` is `false`, the original wire
-/// JSON arguments need no reserved-key stripping and can be forwarded as-is;
-/// when `true`, the caller can materialize and strip via [`sanitize_args`].
+/// The only constructor is crate-private: a `SanitizedArgs` can only be
+/// obtained from an `Allow` verdict, so code that forwards
+/// `sanitized_args.as_bytes()` cannot accidentally forward the original
+/// wire bytes (which may still carry `_selektron_*` / policy
+/// `reserved_keys`). The bytes are the canonical (RFC 8785, W5-B verbatim
+/// beyond 2^53) form of the sanitized argument object.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SanitizedArgs {
+    bytes: String,
+}
+
+impl SanitizedArgs {
+    pub(crate) fn from_canonical(bytes: String) -> Self {
+        Self { bytes }
+    }
+
+    /// The sanitized argument object as canonical JSON text. This — not
+    /// the caller's original input — is what may be forwarded downstream.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.bytes
+    }
+
+    /// [`SanitizedArgs::as_str`] as bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_bytes()
+    }
+
+    /// Consume into the owned canonical JSON text.
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.bytes
+    }
+}
+
+impl std::fmt::Display for SanitizedArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.bytes)
+    }
+}
+
+/// Outcome of [`CompiledPolicy::evaluate_tape`] (V15-PERF, SLK-17).
+///
+/// The five stages run directly on a borrowed [`JsonTape`]. On `Allow`
+/// the verdict carries [`SanitizedArgs`] — canonical bytes with reserved
+/// control keys already removed — so a proxy forwards those bytes
+/// instead of the original wire JSON (the pre-SLK-17 shape only flagged
+/// `has_reserved_keys`, and forwarding the originals leaked the reserved
+/// keys downstream). Materializing the sanitized bytes costs one DOM
+/// pass on the `Allow` path; `Deny` stays zero-DOM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapeVerdict {
     /// The call is allowed across all five stages.
@@ -1328,8 +2269,12 @@ pub enum TapeVerdict {
         /// Pin digest when a tool definition + manifest were supplied, else `None`.
         digest: Option<String>,
         /// `true` iff at least one reserved control key (`_selektron_*` or
-        /// policy `reserved_keys`) is present anywhere in the argument object.
+        /// policy `reserved_keys`) was present anywhere in the argument
+        /// object (and was stripped from `sanitized_args`).
         has_reserved_keys: bool,
+        /// Canonical argument bytes with reserved keys removed; forward
+        /// these, never the original input (SLK-17).
+        sanitized_args: SanitizedArgs,
     },
     /// The call is denied at `stage` (1–5) for `reason`.
     Deny {
@@ -1359,8 +2304,17 @@ impl TapeVerdict {
         }
     }
 
+    /// The forwardable sanitized argument bytes on `Allow` (SLK-17).
+    #[must_use]
+    pub fn sanitized_args(&self) -> Option<&SanitizedArgs> {
+        match self {
+            TapeVerdict::Allow { sanitized_args, .. } => Some(sanitized_args),
+            TapeVerdict::Deny { .. } => None,
+        }
+    }
+
     /// `true` iff this verdict is `Allow` and the input arguments contained at
-    /// least one reserved control key that must be stripped before forwarding.
+    /// least one reserved control key that was stripped from `sanitized_args`.
     #[must_use]
     pub fn has_reserved_keys(&self) -> bool {
         matches!(
@@ -1373,6 +2327,240 @@ impl TapeVerdict {
     }
 }
 
+/// Builder for the embeddable evaluator (SLK-17).
+///
+/// The low-level [`CompiledPolicy`] entry points skip stage 3 (pin
+/// integrity) whenever the caller passes `None` for the manifest or the
+/// tool definition — an easy silent-ALLOW trap for embedders. This
+/// builder removes the trap: [`EvaluatorBuilder::build`] fails unless
+/// the caller either supplies a pin [`Manifest`] via
+/// [`EvaluatorBuilder::manifest`] or explicitly opts out of pin
+/// checking via
+/// [`EvaluatorBuilder::allow_unpinned_tools_explicit_opt_out`].
+/// Supplying both is also a construction error (ambiguous intent).
+pub struct EvaluatorBuilder {
+    policy: Policy,
+    manifest: Option<Manifest>,
+    pin_opt_out: bool,
+}
+
+impl EvaluatorBuilder {
+    /// Start building an evaluator around `policy`. No manifest and no
+    /// opt-out yet: [`EvaluatorBuilder::build`] will fail in this state.
+    #[must_use]
+    pub fn new(policy: Policy) -> Self {
+        Self {
+            policy,
+            manifest: None,
+            pin_opt_out: false,
+        }
+    }
+
+    /// Pin every evaluated tool against `manifest` (stage 3 enforced;
+    /// a call evaluated without a tool definition is denied
+    /// `ToolNotPinned`, never silently allowed).
+    #[must_use]
+    pub fn manifest(mut self, manifest: Manifest) -> Self {
+        self.manifest = Some(manifest);
+        self
+    }
+
+    /// Explicitly opt out of pin checking: stage 3 is skipped by
+    /// declaration, not by omission. The name is deliberately long so
+    /// the decision is visible in code review and greppable in audits.
+    #[must_use]
+    pub fn allow_unpinned_tools_explicit_opt_out(mut self) -> Self {
+        self.pin_opt_out = true;
+        self
+    }
+
+    /// Build the evaluator. Errors (never a silent ALLOW evaluator)
+    /// when neither a manifest nor the explicit opt-out was supplied,
+    /// when both were supplied, when the manifest is invalid, or when
+    /// the policy does not compile.
+    pub fn build(self) -> Result<EmbeddedEvaluator, CoreError> {
+        match (&self.manifest, self.pin_opt_out) {
+            (None, false) => Err(CoreError::Policy(
+                "EvaluatorBuilder: no pin manifest supplied and no explicit opt-out \
+                 (allow_unpinned_tools_explicit_opt_out) declared; refusing to build \
+                 an evaluator that would silently skip stage 3 pin checking (SLK-17)"
+                    .to_string(),
+            )),
+            (Some(_), true) => Err(CoreError::Policy(
+                "EvaluatorBuilder: both a pin manifest and the explicit pin opt-out \
+                 were supplied; declare exactly one (SLK-17)"
+                    .to_string(),
+            )),
+            _ => {
+                if let Some(manifest) = &self.manifest {
+                    manifest.validate()?;
+                }
+                let index = self.manifest.as_ref().map(Manifest::index);
+                Ok(EmbeddedEvaluator {
+                    compiled: CompiledPolicy::new(self.policy)?,
+                    manifest: self.manifest,
+                    index,
+                })
+            }
+        }
+    }
+}
+
+/// An embeddable evaluator with the stage-3 contract decided at
+/// construction time (SLK-17): either every call is pin-checked against
+/// a manifest (a missing tool definition denies `ToolNotPinned`), or
+/// the builder recorded an explicit opt-out. There is no third,
+/// silent-skip state. Immutable and `Send + Sync` like
+/// [`CompiledPolicy`].
+pub struct EmbeddedEvaluator {
+    compiled: CompiledPolicy,
+    manifest: Option<Manifest>,
+    index: Option<ManifestIndex>,
+}
+
+impl EmbeddedEvaluator {
+    /// Start building an evaluator; see [`EvaluatorBuilder`].
+    #[must_use]
+    pub fn builder(policy: Policy) -> EvaluatorBuilder {
+        EvaluatorBuilder::new(policy)
+    }
+
+    /// `true` iff stage 3 pin checking is enforced (a manifest was
+    /// supplied); `false` only after the explicit opt-out.
+    #[must_use]
+    pub fn pin_check_enabled(&self) -> bool {
+        self.manifest.is_some()
+    }
+
+    /// The pin manifest, when pin checking is enabled.
+    #[must_use]
+    pub fn manifest(&self) -> Option<&Manifest> {
+        self.manifest.as_ref()
+    }
+
+    /// The underlying compiled policy (low-level access; prefer the
+    /// `evaluate*` methods here, which enforce the builder contract).
+    #[must_use]
+    pub fn compiled_policy(&self) -> &CompiledPolicy {
+        &self.compiled
+    }
+
+    fn missing_definition_deny(&self, tool_name: &str) -> Option<Decision> {
+        if self.manifest.is_some() {
+            Some(Decision::Deny {
+                reason: DenyReason {
+                    kind: DenyKind::ToolNotPinned,
+                    message: format!(
+                        "tool {:?} evaluated without a tool definition while pin \
+                         checking is enabled; refusing to skip stage 3 (SLK-17)",
+                        redact_tool_name(tool_name)
+                    ),
+                },
+                stage: 3,
+                digest: None,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Evaluate one call. With pin checking enabled, `tool_definition`
+    /// must be `Some` and match the manifest pin (drift denies
+    /// `PinDrift`, an unpinned tool denies `ToolNotPinned`); with the
+    /// explicit opt-out the definition is ignored. On `Allow`,
+    /// `sanitized_args` carries no reserved keys.
+    #[must_use]
+    pub fn evaluate(
+        &self,
+        tool_name: &str,
+        args: &JsonValue,
+        tool_definition: Option<&ToolDefinition>,
+    ) -> Decision {
+        if tool_definition.is_none() {
+            if let Some(deny) = self.missing_definition_deny(tool_name) {
+                return deny;
+            }
+        }
+        self.compiled.evaluate_indexed(
+            &EvaluationInput {
+                tool_name,
+                args,
+                tool_definition: if self.manifest.is_some() {
+                    tool_definition
+                } else {
+                    None
+                },
+                manifest: self.manifest.as_ref(),
+            },
+            self.index.as_ref(),
+        )
+    }
+
+    /// [`EmbeddedEvaluator::evaluate`] over raw argument JSON (stage 1
+    /// covers malformed JSON, duplicate keys, depth and payload caps).
+    #[must_use]
+    pub fn evaluate_json(
+        &self,
+        tool_name: &str,
+        args_json: &str,
+        tool_definition: Option<&ToolDefinition>,
+    ) -> Decision {
+        if tool_definition.is_none() {
+            if let Some(deny) = self.missing_definition_deny(tool_name) {
+                return deny;
+            }
+        }
+        self.compiled.evaluate_json(
+            tool_name,
+            args_json,
+            if self.manifest.is_some() {
+                tool_definition
+            } else {
+                None
+            },
+            self.manifest.as_ref(),
+        )
+    }
+
+    /// [`EmbeddedEvaluator::evaluate`] over a borrowed [`JsonTape`].
+    /// On `Allow` the verdict carries [`SanitizedArgs`] bytes with
+    /// reserved keys removed — forward those, never the original wire
+    /// JSON (SLK-17).
+    #[must_use]
+    pub fn evaluate_tape(
+        &self,
+        tool_name: &str,
+        tape: &JsonTape<'_>,
+        tool_definition: Option<&ToolDefinition>,
+    ) -> TapeVerdict {
+        if tool_definition.is_none() {
+            if let Some(Decision::Deny {
+                reason,
+                stage,
+                digest,
+            }) = self.missing_definition_deny(tool_name)
+            {
+                return TapeVerdict::Deny {
+                    reason,
+                    stage,
+                    digest,
+                };
+            }
+        }
+        self.compiled.evaluate_tape(
+            tool_name,
+            tape,
+            if self.manifest.is_some() {
+                tool_definition
+            } else {
+                None
+            },
+            self.manifest.as_ref(),
+            self.index.as_ref(),
+        )
+    }
+}
+
 /// Input to one evaluation.
 pub struct EvaluationInput<'a> {
     /// Name of the tool being called.
@@ -1381,7 +2569,9 @@ pub struct EvaluationInput<'a> {
     /// stage 1).
     pub args: &'a JsonValue,
     /// Active tool definition for the pin check (stage 3). When `None`, or
-    /// when `manifest` is `None`, stage 3 is skipped.
+    /// when `manifest` is `None`, stage 3 is skipped — the historical
+    /// low-level contract. Embedders who must not skip stage 3 silently
+    /// use [`EvaluatorBuilder`] / [`EmbeddedEvaluator`] instead (SLK-17).
     pub tool_definition: Option<&'a ToolDefinition>,
     /// Pin manifest for the pin check (stage 3).
     pub manifest: Option<&'a Manifest>,
@@ -1404,10 +2594,17 @@ pub struct CompiledPolicy {
     policy: Policy,
     compiled_rules: Vec<CompiledToolRule>,
     rule_index: HashMap<String, usize>,
+    /// SLK-10: restrictive-folded `tool_rules` key -> rule indices, so
+    /// case/confusable/separator variants of a ruled tool resolve the
+    /// rule in O(1) instead of evading it.
+    folded_rule_index: HashMap<String, Vec<usize>>,
     allow_set: Option<HashSet<String>>,
+    /// SLK-10: restrictive-folded denylist entries.
     deny_set: HashSet<String>,
     cleaned_reserved_keys: Vec<String>,
-    has_non_ascii_rules: bool,
+    /// SLK-10: no tool gate configured and no permissive opt-in —
+    /// stage 2 denies every tool.
+    unconfigured_deny_all: bool,
     has_redacted_names: bool,
 }
 
@@ -1423,21 +2620,15 @@ impl CompiledPolicy {
         policy.validate()?;
         let mut compiled_rules: Vec<CompiledToolRule> = Vec::new();
         let mut rule_index: HashMap<String, usize> = HashMap::new();
-        let mut has_non_ascii_rules = false;
+        let mut folded_rule_index: HashMap<String, Vec<usize>> = HashMap::new();
         let mut has_redacted_names = false;
         if let Some(rules) = &policy.tool_rules {
             compiled_rules.reserve(rules.len());
             rule_index.reserve(rules.len());
+            folded_rule_index.reserve(rules.len());
             for (tool, rule) in rules {
                 if tool.contains("[REDACTED]") {
                     has_redacted_names = true;
-                }
-                if !tool.is_ascii()
-                    || tool
-                        .chars()
-                        .any(|c| is_forbidden_format_char(c) || c.is_whitespace())
-                {
-                    has_non_ascii_rules = true;
                 }
                 let mut compiled_patterns = Vec::new();
                 if let Some(patterns) = &rule.string_patterns {
@@ -1463,6 +2654,11 @@ impl CompiledPolicy {
                     compiled_bounds,
                 });
                 rule_index.insert(tool.clone(), idx);
+                let folded = restrictive_tool_lookup_key(tool);
+                if folded.contains("[redacted]") {
+                    has_redacted_names = true;
+                }
+                folded_rule_index.entry(folded).or_default().push(idx);
             }
         }
         let allow_set = policy.allow_tools.as_ref().map(|list| {
@@ -1481,10 +2677,14 @@ impl CompiledPolicy {
             .map(|list| {
                 list.iter()
                     .map(|t| {
-                        if t.contains("[REDACTED]") {
+                        // SLK-10: denylist entries fold case/confusables/
+                        // separators; the allowlist above deliberately
+                        // keeps the exact canonical key.
+                        let folded = restrictive_tool_lookup_key(t);
+                        if folded.contains("[redacted]") {
                             has_redacted_names = true;
                         }
-                        canonical_tool_lookup_key(t).into_owned()
+                        folded
                     })
                     .collect::<HashSet<String>>()
             })
@@ -1494,14 +2694,16 @@ impl CompiledPolicy {
             .into_iter()
             .map(|r| normalize_field_key_clean(&r).into_owned())
             .collect();
+        let unconfigured_deny_all = policy.is_unconfigured_deny_all();
         Ok(CompiledPolicy {
             policy,
             compiled_rules,
             rule_index,
+            folded_rule_index,
             allow_set,
             deny_set,
             cleaned_reserved_keys,
-            has_non_ascii_rules,
+            unconfigured_deny_all,
             has_redacted_names,
         })
     }
@@ -1510,6 +2712,124 @@ impl CompiledPolicy {
     #[must_use]
     pub fn policy(&self) -> &Policy {
         &self.policy
+    }
+
+    /// Stage-2 gate shared by DOM, tape and the `evaluate_json` preview
+    /// so the three paths cannot drift (SLK-10): folded denylist first
+    /// (denylist wins), then the unconfigured deny-all default, then
+    /// the exact allowlist.
+    fn stage2_deny(&self, tool_name: &str) -> Option<Decision> {
+        // Redaction is deferred unless the policy carries redacted-pin
+        // entries (see the V13-PERF note at the DOM stage-2 site): when
+        // `redact_tool_name_cow(name)` differs from `name` it always
+        // contains `[REDACTED]`, whose folded form is `[redacted]`.
+        let safe_name_opt: Option<Cow<'_, str>> = if self.has_redacted_names {
+            Some(redact_tool_name_cow(tool_name))
+        } else {
+            None
+        };
+        if !self.deny_set.is_empty() {
+            let folded_raw = restrictive_tool_lookup_key(tool_name);
+            let folded_safe = safe_name_opt.as_ref().and_then(|s| {
+                if s.as_ref() == tool_name {
+                    None
+                } else {
+                    Some(restrictive_tool_lookup_key(s.as_ref()))
+                }
+            });
+            if self.deny_set.contains(&folded_raw)
+                || folded_safe
+                    .as_ref()
+                    .is_some_and(|fs| self.deny_set.contains(fs))
+            {
+                let safe_name = safe_name_opt.unwrap_or_else(|| redact_tool_name_cow(tool_name));
+                return Some(self.deny(
+                    DenyKind::ToolDenied,
+                    format!("tool {:?} is on the denylist", safe_name),
+                    2,
+                    None,
+                ));
+            }
+        }
+        if self.unconfigured_deny_all {
+            let safe_name = safe_name_opt.unwrap_or_else(|| redact_tool_name_cow(tool_name));
+            return Some(self.deny(
+                DenyKind::ToolNotAllowed,
+                format!(
+                    "tool {:?} is denied: policy configures no allow_tools, deny_tools, or tool_rules and does not set permissive_allow_all_tools (SLK-10 fail-closed default; configure allow_tools or explicitly opt in to permissive mode)",
+                    safe_name
+                ),
+                2,
+                None,
+            ));
+        }
+        if let Some(allow) = &self.allow_set {
+            let norm_raw = canonical_tool_lookup_key(tool_name);
+            let norm_safe = safe_name_opt.as_ref().and_then(|s| {
+                if s.as_ref() == tool_name {
+                    None
+                } else {
+                    Some(canonical_tool_lookup_key(s.as_ref()))
+                }
+            });
+            if !allow.contains(norm_raw.as_ref())
+                && !norm_safe
+                    .as_ref()
+                    .is_some_and(|ns| allow.contains(ns.as_ref()))
+            {
+                let safe_name = safe_name_opt.unwrap_or_else(|| redact_tool_name_cow(tool_name));
+                return Some(self.deny(
+                    DenyKind::ToolNotAllowed,
+                    format!("tool {:?} is not on the allowlist", safe_name),
+                    2,
+                    None,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Indices of every compiled rule applying to `tool_name`: exact raw
+    /// and redacted-pin entries plus restrictive-folded variants
+    /// (SLK-10), deduplicated, in deterministic order.
+    fn matching_rule_indices(&self, tool_name: &str, safe_name_opt: Option<&str>) -> SmallIndices {
+        let mut out = SmallIndices::new();
+        let push_unique = |idx: usize, out: &mut SmallIndices| {
+            if !out.iter().any(|i| i == idx) {
+                out.push(idx);
+            }
+        };
+        if let Some(&idx) = self.rule_index.get(tool_name) {
+            push_unique(idx, &mut out);
+        }
+        if let Some(safe_name) = safe_name_opt {
+            if safe_name != tool_name {
+                if let Some(&idx) = self.rule_index.get(safe_name) {
+                    push_unique(idx, &mut out);
+                }
+            }
+        }
+        if let Some(idxs) = self
+            .folded_rule_index
+            .get(&restrictive_tool_lookup_key(tool_name))
+        {
+            for &idx in idxs {
+                push_unique(idx, &mut out);
+            }
+        }
+        if let Some(safe_name) = safe_name_opt {
+            if safe_name != tool_name {
+                if let Some(idxs) = self
+                    .folded_rule_index
+                    .get(&restrictive_tool_lookup_key(safe_name))
+                {
+                    for &idx in idxs {
+                        push_unique(idx, &mut out);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Evaluate one tool call through the five stages. Total: never panics,
@@ -1596,6 +2916,13 @@ impl CompiledPolicy {
                 digest: None,
             });
         }
+        // Stage 1 (SLK-07): keys colliding after case-fold/normalization
+        // are ambiguous to a case-insensitive downstream consumer; deny
+        // fail-closed at any nesting level, before any rule validates
+        // only the first matching key.
+        if let Some((kind, message)) = find_key_collision_dom(input.args) {
+            return Err(self.deny(kind, message, 1, None));
+        }
 
         // Stage 2: tool allowlist/denylist (denylist wins).
         // V13-PERF (0-loss): whenever `redact_tool_name_cow(name)` differs from
@@ -1618,42 +2945,10 @@ impl CompiledPolicy {
         } else {
             None
         };
-        let norm_safe: Option<Cow<'_, str>> = safe_name_opt.as_ref().and_then(|s| {
-            if s.as_ref() == input.tool_name {
-                None
-            } else {
-                Some(canonical_tool_lookup_key(s.as_ref()))
-            }
-        });
-        if !self.deny_set.is_empty()
-            && (self.deny_set.contains(norm_raw.as_ref())
-                || norm_safe
-                    .as_ref()
-                    .is_some_and(|ns| self.deny_set.contains(ns.as_ref())))
-        {
-            let safe_name = safe_name_opt.unwrap_or_else(|| redact_tool_name_cow(input.tool_name));
-            return Err(self.deny(
-                DenyKind::ToolDenied,
-                format!("tool {:?} is on the denylist", safe_name),
-                2,
-                None,
-            ));
-        }
-        if let Some(allow) = &self.allow_set {
-            if !allow.contains(norm_raw.as_ref())
-                && !norm_safe
-                    .as_ref()
-                    .is_some_and(|ns| allow.contains(ns.as_ref()))
-            {
-                let safe_name =
-                    safe_name_opt.unwrap_or_else(|| redact_tool_name_cow(input.tool_name));
-                return Err(self.deny(
-                    DenyKind::ToolNotAllowed,
-                    format!("tool {:?} is not on the allowlist", safe_name),
-                    2,
-                    None,
-                ));
-            }
+        // SLK-10: folded denylist, unconfigured deny-all default, exact
+        // allowlist — shared with tape/preview via `stage2_deny`.
+        if let Some(deny) = self.stage2_deny(input.tool_name) {
+            return Err(deny);
         }
 
         // Stage 3: pin integrity (only when definition + manifest supplied).
@@ -1719,58 +3014,19 @@ impl CompiledPolicy {
             }
         }
 
-        // Stages 4–5: O(1) HashMap lookup + zero-alloc stack buffer.
+        // Stages 4–5: exact + redacted-pin + SLK-10 folded-variant rule
+        // lookup (O(1) HashMap indices, deduplicated).
         if !self.compiled_rules.is_empty() {
-            let mut stack_idx: [Option<usize>; 2] = [None, None];
-            let mut stack_len = 0usize;
-            if let Some(&idx) = self.rule_index.get(input.tool_name) {
-                stack_idx[stack_len] = Some(idx);
-                stack_len += 1;
-            }
-            if let Some(ref safe_name) = safe_name_opt {
-                if safe_name.as_ref() != input.tool_name {
-                    if let Some(&idx) = self.rule_index.get(safe_name.as_ref()) {
-                        if stack_idx[0] != Some(idx) {
-                            stack_idx[stack_len] = Some(idx);
-                            stack_len += 1;
-                        }
-                    }
-                }
-            }
-            for &idx in stack_idx[..stack_len].iter().flatten() {
+            for idx in self
+                .matching_rule_indices(input.tool_name, safe_name_opt.as_deref())
+                .iter()
+            {
                 let cr = &self.compiled_rules[idx];
                 if let Some(decision) = self.check_stage4(&cr.rule, input, &digest) {
                     return Err(decision);
                 }
                 if let Some(decision) = self.check_stage5_compiled(cr, input, &digest) {
                     return Err(decision);
-                }
-            }
-            if self.has_non_ascii_rules || !is_clean_ascii {
-                let safe_name = safe_name_opt
-                    .as_deref()
-                    .map(Cow::Borrowed)
-                    .unwrap_or_else(|| redact_tool_name_cow(input.tool_name));
-                if let Some(rules) = &self.policy.tool_rules {
-                    for k in rules.keys() {
-                        if k == input.tool_name || k == safe_name.as_ref() {
-                            continue;
-                        }
-                        if policy_name_matches(k, input.tool_name, safe_name.as_ref()) {
-                            if let Some(&idx) = self.rule_index.get(k) {
-                                let cr = &self.compiled_rules[idx];
-                                if let Some(decision) = self.check_stage4(&cr.rule, input, &digest)
-                                {
-                                    return Err(decision);
-                                }
-                                if let Some(decision) =
-                                    self.check_stage5_compiled(cr, input, &digest)
-                                {
-                                    return Err(decision);
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1825,6 +3081,9 @@ impl CompiledPolicy {
                             stage: 1,
                             digest: None,
                         }
+                    } else if let Some((kind, message)) = find_key_collision_tape(tape.nodes(), 0) {
+                        // Stage 1 (SLK-07) precedes the stage-2 preview.
+                        self.deny(kind, message, 1, None)
                     } else if let Some(deny) = stage2_deny_preview {
                         deny
                     } else {
@@ -1871,57 +3130,9 @@ impl CompiledPolicy {
     }
 
     fn preview_stage2_deny(&self, tool_name: &str) -> Option<Decision> {
-        if self.deny_set.is_empty() && self.allow_set.is_none() {
-            return None;
-        }
-        let is_clean_ascii = tool_name.as_bytes().iter().all(|&b| b > 0x20 && b < 0x7f);
-        let norm_raw: Cow<'_, str> = if is_clean_ascii {
-            Cow::Borrowed(tool_name)
-        } else {
-            canonical_tool_lookup_key(tool_name)
-        };
-        let safe_name_opt: Option<Cow<'_, str>> = if self.has_redacted_names {
-            Some(redact_tool_name_cow(tool_name))
-        } else {
-            None
-        };
-        let norm_safe: Option<Cow<'_, str>> = safe_name_opt.as_ref().and_then(|s| {
-            if s.as_ref() == tool_name {
-                None
-            } else {
-                Some(canonical_tool_lookup_key(s.as_ref()))
-            }
-        });
-        if !self.deny_set.is_empty()
-            && (self.deny_set.contains(norm_raw.as_ref())
-                || norm_safe
-                    .as_ref()
-                    .is_some_and(|ns| self.deny_set.contains(ns.as_ref())))
-        {
-            let safe_name = safe_name_opt.unwrap_or_else(|| redact_tool_name_cow(tool_name));
-            return Some(self.deny(
-                DenyKind::ToolDenied,
-                format!("tool {:?} is on the denylist", safe_name),
-                2,
-                None,
-            ));
-        }
-        if let Some(allow) = &self.allow_set {
-            if !allow.contains(norm_raw.as_ref())
-                && !norm_safe
-                    .as_ref()
-                    .is_some_and(|ns| allow.contains(ns.as_ref()))
-            {
-                let safe_name = safe_name_opt.unwrap_or_else(|| redact_tool_name_cow(tool_name));
-                return Some(self.deny(
-                    DenyKind::ToolNotAllowed,
-                    format!("tool {:?} is not on the allowlist", safe_name),
-                    2,
-                    None,
-                ));
-            }
-        }
-        None
+        // SLK-10: identical gate to DOM/tape, including the
+        // unconfigured deny-all default.
+        self.stage2_deny(tool_name)
     }
 
     /// Evaluate a tool call directly over a zero-copy [`JsonTape`] without
@@ -1950,9 +3161,29 @@ impl CompiledPolicy {
                     stage,
                     digest,
                 },
-                Decision::Allow { digest, .. } => TapeVerdict::Allow {
+                // SLK-17: this arm is only reached on a Deny conversion in
+                // practice (stage checks return Deny), but if an Allow ever
+                // flows through it must still carry sanitized bytes, never
+                // a bare flag. Canonicalization of a sanitized DOM that
+                // already passed stage 1 cannot fail on finite numbers; if
+                // it somehow does, fail closed instead of allowing.
+                Decision::Allow {
                     digest,
-                    has_reserved_keys: false,
+                    sanitized_args,
+                } => match crate::json::canonicalize(&sanitized_args) {
+                    Ok(bytes) => TapeVerdict::Allow {
+                        digest,
+                        has_reserved_keys: false,
+                        sanitized_args: SanitizedArgs::from_canonical(bytes),
+                    },
+                    Err(err) => TapeVerdict::Deny {
+                        reason: DenyReason {
+                            kind: DenyKind::ConfigError,
+                            message: format!("sanitizing arguments failed: {err}"),
+                        },
+                        stage: 1,
+                        digest,
+                    },
                 },
             }
         };
@@ -1969,6 +3200,10 @@ impl CompiledPolicy {
                 digest: None,
             };
         }
+        // Stage 1 (SLK-07): case-fold/normalized key collision, any level.
+        if let Some((kind, message)) = find_key_collision_tape(tape.nodes(), 0) {
+            return to_verdict(self.deny(kind, message, 1, None));
+        }
 
         // Stage 2: tool allowlist / denylist.
         let is_clean_ascii = tool_name.as_bytes().iter().all(|&b| b > 0x20 && b < 0x7f);
@@ -1982,41 +3217,10 @@ impl CompiledPolicy {
         } else {
             None
         };
-        let norm_safe: Option<Cow<'_, str>> = safe_name_opt.as_ref().and_then(|s| {
-            if s.as_ref() == tool_name {
-                None
-            } else {
-                Some(canonical_tool_lookup_key(s.as_ref()))
-            }
-        });
-        if !self.deny_set.is_empty()
-            && (self.deny_set.contains(norm_raw.as_ref())
-                || norm_safe
-                    .as_ref()
-                    .is_some_and(|ns| self.deny_set.contains(ns.as_ref())))
-        {
-            let safe_name = safe_name_opt.unwrap_or_else(|| redact_tool_name_cow(tool_name));
-            return to_verdict(self.deny(
-                DenyKind::ToolDenied,
-                format!("tool {:?} is on the denylist", safe_name),
-                2,
-                None,
-            ));
-        }
-        if let Some(allow) = &self.allow_set {
-            if !allow.contains(norm_raw.as_ref())
-                && !norm_safe
-                    .as_ref()
-                    .is_some_and(|ns| allow.contains(ns.as_ref()))
-            {
-                let safe_name = safe_name_opt.unwrap_or_else(|| redact_tool_name_cow(tool_name));
-                return to_verdict(self.deny(
-                    DenyKind::ToolNotAllowed,
-                    format!("tool {:?} is not on the allowlist", safe_name),
-                    2,
-                    None,
-                ));
-            }
+        // SLK-10: folded denylist, unconfigured deny-all default, exact
+        // allowlist — shared with DOM/preview via `stage2_deny`.
+        if let Some(deny) = self.stage2_deny(tool_name) {
+            return to_verdict(deny);
         }
 
         // Stage 3: pin integrity.
@@ -2082,26 +3286,15 @@ impl CompiledPolicy {
             }
         }
 
-        // Stages 4–5 directly on the flat tape slice (zero DOM allocation).
+        // Stages 4–5 directly on the flat tape slice (zero DOM
+        // allocation): exact + redacted-pin + SLK-10 folded-variant
+        // rule lookup.
         let nodes = tape.nodes();
         if !self.compiled_rules.is_empty() {
-            let mut stack_idx: [Option<usize>; 2] = [None, None];
-            let mut stack_len = 0usize;
-            if let Some(&idx) = self.rule_index.get(tool_name) {
-                stack_idx[stack_len] = Some(idx);
-                stack_len += 1;
-            }
-            if let Some(ref safe_name) = safe_name_opt {
-                if safe_name.as_ref() != tool_name {
-                    if let Some(&idx) = self.rule_index.get(safe_name.as_ref()) {
-                        if stack_idx[0] != Some(idx) {
-                            stack_idx[stack_len] = Some(idx);
-                            stack_len += 1;
-                        }
-                    }
-                }
-            }
-            for &idx in stack_idx[..stack_len].iter().flatten() {
+            for idx in self
+                .matching_rule_indices(tool_name, safe_name_opt.as_deref())
+                .iter()
+            {
                 let cr = &self.compiled_rules[idx];
                 if let Some(decision) = self.check_stage4_tape(&cr.rule, nodes, 0, "", &digest) {
                     return to_verdict(decision);
@@ -2110,38 +3303,27 @@ impl CompiledPolicy {
                     return to_verdict(decision);
                 }
             }
-            if self.has_non_ascii_rules || !is_clean_ascii {
-                let safe_name = safe_name_opt
-                    .as_deref()
-                    .map(Cow::Borrowed)
-                    .unwrap_or_else(|| redact_tool_name_cow(tool_name));
-                if let Some(rules) = &self.policy.tool_rules {
-                    for k in rules.keys() {
-                        if k == tool_name || k == safe_name.as_ref() {
-                            continue;
-                        }
-                        if policy_name_matches(k, tool_name, safe_name.as_ref()) {
-                            if let Some(&idx) = self.rule_index.get(k) {
-                                let cr = &self.compiled_rules[idx];
-                                if let Some(decision) =
-                                    self.check_stage4_tape(&cr.rule, nodes, 0, "", &digest)
-                                {
-                                    return to_verdict(decision);
-                                }
-                                if let Some(decision) = self.check_stage5_tape(cr, nodes, &digest) {
-                                    return to_verdict(decision);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
 
         let has_reserved_keys = tape_has_reserved_keys(nodes, 0, &self.cleaned_reserved_keys, 0);
-        TapeVerdict::Allow {
-            digest,
-            has_reserved_keys,
+        // SLK-17: always materialize the sanitized bytes on Allow so the
+        // caller forwards `sanitized_args`, never the original wire JSON.
+        let sanitized =
+            sanitize_args_precleaned(&tape.to_json_value(), &self.cleaned_reserved_keys);
+        match crate::json::canonicalize(&sanitized) {
+            Ok(bytes) => TapeVerdict::Allow {
+                digest,
+                has_reserved_keys,
+                sanitized_args: SanitizedArgs::from_canonical(bytes),
+            },
+            Err(err) => TapeVerdict::Deny {
+                reason: DenyReason {
+                    kind: DenyKind::ConfigError,
+                    message: format!("sanitizing arguments failed: {err}"),
+                },
+                stage: 1,
+                digest,
+            },
         }
     }
 
@@ -2154,7 +3336,8 @@ impl CompiledPolicy {
         digest: &Option<String>,
     ) -> Option<Decision> {
         let has_path_rule = rule.forbid_dotdot.unwrap_or(false) || rule.path_prefixes.is_some();
-        let has_ssrf_rule = rule.check_urls_for_ssrf.unwrap_or(false);
+        let has_ssrf_rule =
+            rule.check_urls_for_ssrf.unwrap_or(false) || rule.allowed_hosts.is_some();
         let has_stage4_rule = has_path_rule || has_ssrf_rule;
         match nodes.get(idx)? {
             TapeNode::Object { end_idx, .. } => {
@@ -2191,7 +3374,12 @@ impl CompiledPolicy {
                         }
                         if has_stage4_rule && !(has_ssrf_rule && url_key) {
                             if let Some(decision) = self.check_cross_class_url_tape(
-                                selector, nodes, val_idx, url_key, digest,
+                                selector,
+                                nodes,
+                                val_idx,
+                                url_key,
+                                rule.allowed_hosts.as_deref(),
+                                digest,
                             ) {
                                 return Some(decision);
                             }
@@ -2199,9 +3387,13 @@ impl CompiledPolicy {
                     }
                     if has_ssrf_rule && url_key {
                         checked_leaf = true;
-                        if let Some(decision) =
-                            self.check_url_field_tape(selector, nodes, val_idx, digest)
-                        {
+                        if let Some(decision) = self.check_url_field_tape(
+                            selector,
+                            nodes,
+                            val_idx,
+                            rule.allowed_hosts.as_deref(),
+                            digest,
+                        ) {
                             return Some(decision);
                         }
                         if !has_path_rule {
@@ -2219,15 +3411,25 @@ impl CompiledPolicy {
                             {
                                 return Some(decision);
                             }
-                            if let Some(decision) = self
-                                .check_cross_class_url_tape(selector, nodes, val_idx, true, digest)
-                            {
+                            if let Some(decision) = self.check_cross_class_url_tape(
+                                selector,
+                                nodes,
+                                val_idx,
+                                true,
+                                rule.allowed_hosts.as_deref(),
+                                digest,
+                            ) {
                                 return Some(decision);
                             }
                         } else if path_key {
-                            if let Some(decision) = self
-                                .check_cross_class_url_tape(selector, nodes, val_idx, false, digest)
-                            {
+                            if let Some(decision) = self.check_cross_class_url_tape(
+                                selector,
+                                nodes,
+                                val_idx,
+                                false,
+                                rule.allowed_hosts.as_deref(),
+                                digest,
+                            ) {
                                 return Some(decision);
                             }
                             if let Some(decision) = self
@@ -2270,8 +3472,10 @@ impl CompiledPolicy {
             }
             TapeNode::String(s) if has_stage4_rule => {
                 let s = s.as_ref();
-                if looks_like_unlabeled_url(s) {
-                    if let Some(decision) = self.check_url_ssrf(s, prefix, digest) {
+                if looks_like_unlabeled_url(s, rule.allowed_hosts.is_some()) {
+                    if let Some(decision) =
+                        self.check_url_ssrf(s, prefix, rule.allowed_hosts.as_deref(), digest)
+                    {
                         return Some(decision);
                     }
                     if let Some(url_path) = url_path_portion(s) {
@@ -2366,14 +3570,16 @@ impl CompiledPolicy {
         nodes: &[TapeNode<'_>],
         idx: usize,
         url_key_hint: bool,
+        allowed_hosts: Option<&[String]>,
         digest: &Option<String>,
     ) -> Option<Decision> {
         match nodes.get(idx)? {
             TapeNode::String(s)
                 if (url_key_hint && looks_like_url_or_host(s.as_ref()))
-                    || (!url_key_hint && looks_like_unlabeled_url(s.as_ref())) =>
+                    || (!url_key_hint
+                        && looks_like_unlabeled_url(s.as_ref(), allowed_hosts.is_some())) =>
             {
-                self.check_url_ssrf(s.as_ref(), selector, digest)
+                self.check_url_ssrf(s.as_ref(), selector, allowed_hosts, digest)
             }
             TapeNode::Array { end_idx, .. } => {
                 let end = (*end_idx).min(nodes.len());
@@ -2381,9 +3587,14 @@ impl CompiledPolicy {
                 let mut index = 0usize;
                 while cur < end {
                     let elem_sel = format!("{selector}[{index}]");
-                    if let Some(decision) =
-                        self.check_cross_class_url_tape(&elem_sel, nodes, cur, url_key_hint, digest)
-                    {
+                    if let Some(decision) = self.check_cross_class_url_tape(
+                        &elem_sel,
+                        nodes,
+                        cur,
+                        url_key_hint,
+                        allowed_hosts,
+                        digest,
+                    ) {
                         return Some(decision);
                     }
                     cur = next_tape_sibling(nodes, cur);
@@ -2406,6 +3617,7 @@ impl CompiledPolicy {
                         nodes,
                         val_idx,
                         url_key_hint,
+                        allowed_hosts,
                         digest,
                     ) {
                         return Some(decision);
@@ -2477,10 +3689,13 @@ impl CompiledPolicy {
         selector: &str,
         nodes: &[TapeNode<'_>],
         idx: usize,
+        allowed_hosts: Option<&[String]>,
         digest: &Option<String>,
     ) -> Option<Decision> {
         match nodes.get(idx) {
-            Some(TapeNode::String(url)) => self.check_url_ssrf(url.as_ref(), selector, digest),
+            Some(TapeNode::String(url)) => {
+                self.check_url_ssrf(url.as_ref(), selector, allowed_hosts, digest)
+            }
             Some(TapeNode::Array { len, end_idx }) if *len > 0 => {
                 let end = (*end_idx).min(nodes.len());
                 let mut cur = idx + 1;
@@ -2490,7 +3705,7 @@ impl CompiledPolicy {
                     match nodes.get(cur) {
                         Some(TapeNode::String(url)) => {
                             if let Some(decision) =
-                                self.check_url_ssrf(url.as_ref(), &elem_sel, digest)
+                                self.check_url_ssrf(url.as_ref(), &elem_sel, allowed_hosts, digest)
                             {
                                 return Some(decision);
                             }
@@ -2525,84 +3740,113 @@ impl CompiledPolicy {
         digest: &Option<String>,
     ) -> Option<Decision> {
         for (selector, bound) in &compiled_rule.compiled_bounds {
-            let Some(val_idx) = select_tape(nodes, selector) else {
-                continue;
+            // SLK-11: `[*]` checks every element; a plain selector keeps
+            // the zero-alloc single lookup. Missing branches are skipped
+            // here and only deny via `required_fields` below.
+            let val_indices: Vec<usize> = if selector_has_wildcard(selector) {
+                select_all_tape(nodes, selector).0
+            } else {
+                match select_tape(nodes, selector) {
+                    Some(idx) => vec![idx],
+                    None => continue,
+                }
             };
-            match nodes.get(val_idx) {
-                Some(TapeNode::Number(n)) => {
-                    if !n.is_finite() {
+            for val_idx in val_indices {
+                match nodes.get(val_idx) {
+                    Some(TapeNode::Number(n)) => {
+                        if !n.is_finite() {
+                            return Some(self.deny(
+                                DenyKind::InvalidType,
+                                format!("field {selector} must be a finite number"),
+                                5,
+                                digest.clone(),
+                            ));
+                        }
+                        if !bound.contains(*n) {
+                            return Some(self.deny(
+                                DenyKind::NumericBound,
+                                format!(
+                                    "field {selector} value {n} is outside [{}, {}]",
+                                    bound.min, bound.max
+                                ),
+                                5,
+                                digest.clone(),
+                            ));
+                        }
+                    }
+                    Some(TapeNode::BigInt(s)) => {
+                        // SLK-11: exact integer comparison, never via f64.
+                        if !bound.contains_bigint(s) {
+                            return Some(self.deny(
+                                DenyKind::NumericBound,
+                                format!(
+                                    "field {selector} value {s} is outside [{}, {}]",
+                                    bound.min, bound.max
+                                ),
+                                5,
+                                digest.clone(),
+                            ));
+                        }
+                    }
+                    _ => {
                         return Some(self.deny(
                             DenyKind::InvalidType,
-                            format!("field {selector} must be a finite number"),
+                            format!("field {selector} must be a number"),
                             5,
                             digest.clone(),
                         ));
                     }
-                    if !bound.contains(*n) {
-                        return Some(self.deny(
-                            DenyKind::NumericBound,
-                            format!(
-                                "field {selector} value {n} is outside [{}, {}]",
-                                bound.min, bound.max
-                            ),
-                            5,
-                            digest.clone(),
-                        ));
-                    }
-                }
-                Some(TapeNode::BigInt(s)) => {
-                    let Some(number) = s.parse::<f64>().ok().filter(|n| n.is_finite()) else {
-                        return Some(self.deny(
-                            DenyKind::InvalidType,
-                            format!("field {selector} must be a finite number"),
-                            5,
-                            digest.clone(),
-                        ));
-                    };
-                    if !bound.contains(number) {
-                        return Some(self.deny(
-                            DenyKind::NumericBound,
-                            format!(
-                                "field {selector} value {number} is outside [{}, {}]",
-                                bound.min, bound.max
-                            ),
-                            5,
-                            digest.clone(),
-                        ));
-                    }
-                }
-                _ => {
-                    return Some(self.deny(
-                        DenyKind::InvalidType,
-                        format!("field {selector} must be a number"),
-                        5,
-                        digest.clone(),
-                    ));
                 }
             }
         }
         for (selector, regex) in &compiled_rule.compiled_patterns {
-            let Some(val_idx) = select_tape(nodes, selector) else {
-                continue;
+            let val_indices: Vec<usize> = if selector_has_wildcard(selector) {
+                select_all_tape(nodes, selector).0
+            } else {
+                match select_tape(nodes, selector) {
+                    Some(idx) => vec![idx],
+                    None => continue,
+                }
             };
-            match nodes.get(val_idx) {
-                Some(TapeNode::String(text)) => {
-                    if !regex.is_match(text.as_ref()) {
+            for val_idx in val_indices {
+                match nodes.get(val_idx) {
+                    Some(TapeNode::String(text)) => {
+                        if !regex.is_match(text.as_ref()) {
+                            return Some(self.deny(
+                                DenyKind::RegexMismatch,
+                                format!(
+                                    "field {selector} value {:?} does not match its pattern",
+                                    text.as_ref()
+                                ),
+                                5,
+                                digest.clone(),
+                            ));
+                        }
+                    }
+                    _ => {
                         return Some(self.deny(
-                            DenyKind::RegexMismatch,
-                            format!(
-                                "field {selector} value {:?} does not match its pattern",
-                                text.as_ref()
-                            ),
+                            DenyKind::InvalidType,
+                            format!("field {selector} must be a string"),
                             5,
                             digest.clone(),
                         ));
                     }
                 }
-                _ => {
+            }
+        }
+        // SLK-11: required selectors must resolve on every branch.
+        if let Some(required) = &compiled_rule.rule.required_fields {
+            for selector in required {
+                let satisfied = if selector_has_wildcard(selector) {
+                    let (values, missing) = select_all_tape(nodes, selector);
+                    !values.is_empty() && missing == 0
+                } else {
+                    select_tape(nodes, selector).is_some()
+                };
+                if !satisfied {
                     return Some(self.deny(
-                        DenyKind::InvalidType,
-                        format!("field {selector} must be a string"),
+                        DenyKind::MissingRequired,
+                        format!("required field {selector} is missing"),
                         5,
                         digest.clone(),
                     ));
@@ -2637,7 +3881,8 @@ impl CompiledPolicy {
         digest: &Option<String>,
     ) -> Option<Decision> {
         let has_path_rule = rule.forbid_dotdot.unwrap_or(false) || rule.path_prefixes.is_some();
-        let has_ssrf_rule = rule.check_urls_for_ssrf.unwrap_or(false);
+        let has_ssrf_rule =
+            rule.check_urls_for_ssrf.unwrap_or(false) || rule.allowed_hosts.is_some();
         let has_stage4_rule = has_path_rule || has_ssrf_rule;
         match value {
             JsonValue::Object(entries) => {
@@ -2665,16 +3910,25 @@ impl CompiledPolicy {
                             return Some(decision);
                         }
                         if has_stage4_rule && !(has_ssrf_rule && url_key) {
-                            if let Some(decision) =
-                                self.check_cross_class_url(selector, val, url_key, digest)
-                            {
+                            if let Some(decision) = self.check_cross_class_url(
+                                selector,
+                                val,
+                                url_key,
+                                rule.allowed_hosts.as_deref(),
+                                digest,
+                            ) {
                                 return Some(decision);
                             }
                         }
                     }
                     if has_ssrf_rule && url_key {
                         checked_leaf = true;
-                        if let Some(decision) = self.check_url_field(selector, val, digest) {
+                        if let Some(decision) = self.check_url_field(
+                            selector,
+                            val,
+                            rule.allowed_hosts.as_deref(),
+                            digest,
+                        ) {
                             return Some(decision);
                         }
                         if !has_path_rule {
@@ -2692,15 +3946,23 @@ impl CompiledPolicy {
                             {
                                 return Some(decision);
                             }
-                            if let Some(decision) =
-                                self.check_cross_class_url(selector, val, true, digest)
-                            {
+                            if let Some(decision) = self.check_cross_class_url(
+                                selector,
+                                val,
+                                true,
+                                rule.allowed_hosts.as_deref(),
+                                digest,
+                            ) {
                                 return Some(decision);
                             }
                         } else if path_key {
-                            if let Some(decision) =
-                                self.check_cross_class_url(selector, val, false, digest)
-                            {
+                            if let Some(decision) = self.check_cross_class_url(
+                                selector,
+                                val,
+                                false,
+                                rule.allowed_hosts.as_deref(),
+                                digest,
+                            ) {
                                 return Some(decision);
                             }
                             if let Some(decision) =
@@ -2732,8 +3994,10 @@ impl CompiledPolicy {
                 None
             }
             JsonValue::String(s) if has_stage4_rule => {
-                if looks_like_unlabeled_url(s) {
-                    if let Some(decision) = self.check_url_ssrf(s, prefix, digest) {
+                if looks_like_unlabeled_url(s, rule.allowed_hosts.is_some()) {
+                    if let Some(decision) =
+                        self.check_url_ssrf(s, prefix, rule.allowed_hosts.as_deref(), digest)
+                    {
                         return Some(decision);
                     }
                     if let Some(url_path) = url_path_portion(s) {
@@ -2811,21 +4075,26 @@ impl CompiledPolicy {
         selector: &str,
         value: &JsonValue,
         url_key_hint: bool,
+        allowed_hosts: Option<&[String]>,
         digest: &Option<String>,
     ) -> Option<Decision> {
         match value {
             JsonValue::String(s)
                 if (url_key_hint && looks_like_url_or_host(s))
-                    || (!url_key_hint && looks_like_unlabeled_url(s)) =>
+                    || (!url_key_hint && looks_like_unlabeled_url(s, allowed_hosts.is_some())) =>
             {
-                self.check_url_ssrf(s, selector, digest)
+                self.check_url_ssrf(s, selector, allowed_hosts, digest)
             }
             JsonValue::Array(items) => {
                 for (index, item) in items.iter().enumerate() {
                     let elem_sel = format!("{selector}[{index}]");
-                    if let Some(decision) =
-                        self.check_cross_class_url(&elem_sel, item, url_key_hint, digest)
-                    {
+                    if let Some(decision) = self.check_cross_class_url(
+                        &elem_sel,
+                        item,
+                        url_key_hint,
+                        allowed_hosts,
+                        digest,
+                    ) {
                         return Some(decision);
                     }
                 }
@@ -2834,9 +4103,13 @@ impl CompiledPolicy {
             JsonValue::Object(entries) => {
                 for (k, v) in entries {
                     let child_sel = format!("{selector}.{k}");
-                    if let Some(decision) =
-                        self.check_cross_class_url(&child_sel, v, url_key_hint, digest)
-                    {
+                    if let Some(decision) = self.check_cross_class_url(
+                        &child_sel,
+                        v,
+                        url_key_hint,
+                        allowed_hosts,
+                        digest,
+                    ) {
                         return Some(decision);
                     }
                 }
@@ -2923,7 +4196,16 @@ impl CompiledPolicy {
         // enforce without one.
         if rule.forbid_dotdot.unwrap_or(false) || rule.path_prefixes.is_some() || enforce_traversal
         {
-            if let Some(reason) = path_traversal_reason(path) {
+            // SLK-13: a drive-letter/UNC root is legitimate only when the
+            // operator configured a matching Windows prefix; without one
+            // the strict lexical check below still denies it.
+            let traversal = match &rule.path_prefixes {
+                Some(prefixes) if windows_root_is_configured(path, prefixes) => {
+                    path_traversal_reason_configured(path, true)
+                }
+                _ => path_traversal_reason(path),
+            };
+            if let Some(reason) = traversal {
                 return Some(self.deny(
                     DenyKind::PathTraversal,
                     format!("field {selector} ({path:?}): {reason}"),
@@ -2964,16 +4246,19 @@ impl CompiledPolicy {
         &self,
         selector: &str,
         value: &JsonValue,
+        allowed_hosts: Option<&[String]>,
         digest: &Option<String>,
     ) -> Option<Decision> {
         match value {
-            JsonValue::String(url) => self.check_url_ssrf(url, selector, digest),
+            JsonValue::String(url) => self.check_url_ssrf(url, selector, allowed_hosts, digest),
             JsonValue::Array(items) if !items.is_empty() => {
                 for (index, item) in items.iter().enumerate() {
                     let elem_sel = format!("{selector}[{index}]");
                     match item {
                         JsonValue::String(url) => {
-                            if let Some(decision) = self.check_url_ssrf(url, &elem_sel, digest) {
+                            if let Some(decision) =
+                                self.check_url_ssrf(url, &elem_sel, allowed_hosts, digest)
+                            {
                                 return Some(decision);
                             }
                         }
@@ -3002,8 +4287,14 @@ impl CompiledPolicy {
         &self,
         url: &str,
         selector: &str,
+        allowed_hosts: Option<&[String]>,
         digest: &Option<String>,
     ) -> Option<Decision> {
+        // FW-SSRF-01: leading whitespace/format chars are stripped by
+        // WHATWG URL parsing and downstream resolvers, so classify the
+        // stripped value (`" http://127.0.0.1/"`, `"<ZWSP>http://…"`);
+        // interior whitespace/control still denies fail-closed below.
+        let url = strip_leading_url_noise(url);
         if url.is_empty() || swar_has_ctrl_or_space_or_del(url.as_bytes()) {
             return Some(self.deny(
                 DenyKind::SsrfBlocked,
@@ -3052,27 +4343,62 @@ impl CompiledPolicy {
                 digest.clone(),
             ));
         }
-        if let Some(ip) = parse_ip_lenient(normalized) {
-            if !classify(&ip).is_public() {
+        // SLK-08: internal/metadata DNS names deny lexically — the server,
+        // not this gate, would resolve them. The denylist wins over
+        // `allowed_hosts` (an allowlist cannot resurrect an internal name).
+        if let Some(reason) = internal_dns_name_reason(normalized) {
+            return Some(self.deny(
+                DenyKind::SsrfBlocked,
+                format!("field {selector} ({url:?}) {reason} ({normalized:?})"),
+                4,
+                digest.clone(),
+            ));
+        }
+        let ip = parse_ip_lenient(normalized);
+        let dec_ip = selektron_ssrf::parse_ipv4_decimal(normalized).map(std::net::IpAddr::V4);
+        for candidate_ip in [ip, dec_ip].into_iter().flatten() {
+            if !classify(&candidate_ip).is_public() || is_known_metadata_ip(&candidate_ip) {
                 return Some(self.deny(
                     DenyKind::SsrfBlocked,
                     format!(
-                        "field {selector} ({url:?}) targets non-public address {ip} ({})",
-                        classify(&ip)
+                        "field {selector} ({url:?}) targets non-public address {candidate_ip} ({})",
+                        classify(&candidate_ip)
                     ),
                     4,
                     digest.clone(),
                 ));
             }
-            return None;
         }
-        if looks_like_numeric_host(normalized) {
+        if ip.is_none() && dec_ip.is_none() && looks_like_numeric_host(normalized) {
             return Some(self.deny(
                 DenyKind::SsrfBlocked,
                 format!("field {selector} ({url:?}) has an ambiguous numeric host {normalized:?}"),
                 4,
                 digest.clone(),
             ));
+        }
+        // SLK-08 principal path: exact-match host allowlist. Note an
+        // allowlisted name can still resolve/rebind to an internal
+        // address on the server; this gate never resolves DNS.
+        if let Some(allowed) = allowed_hosts {
+            let key = match ip {
+                Some(ip) => ip.to_string(),
+                None => normalized.to_ascii_lowercase(),
+            };
+            let listed = allowed.iter().any(|entry| {
+                entry.eq_ignore_ascii_case(&key)
+                    || normalize_allowed_host(entry).is_ok_and(|c| c == key)
+            });
+            if !listed {
+                return Some(self.deny(
+                    DenyKind::SsrfBlocked,
+                    format!(
+                        "field {selector} ({url:?}) host {normalized:?} is not in allowed_hosts"
+                    ),
+                    4,
+                    digest.clone(),
+                ));
+            }
         }
         None
     }
@@ -3088,56 +4414,111 @@ impl CompiledPolicy {
         digest: &Option<String>,
     ) -> Option<Decision> {
         for (selector, bound) in &compiled_rule.compiled_bounds {
-            match select(input.args, selector) {
-                None => continue,
-                Some(val @ (JsonValue::Number(_) | JsonValue::BigInt(_))) => {
-                    let Some(number) = val.as_f64() else {
+            // SLK-11: `[*]` checks every element; missing branches are
+            // skipped here and only deny via `required_fields` below.
+            let values: Vec<&JsonValue> = if selector_has_wildcard(selector) {
+                select_all(input.args, selector).0
+            } else {
+                match select(input.args, selector) {
+                    Some(v) => vec![v],
+                    None => continue,
+                }
+            };
+            for val in values {
+                match val {
+                    JsonValue::BigInt(text) => {
+                        // SLK-11: exact integer comparison, never via f64.
+                        if !bound.contains_bigint(text) {
+                            return Some(self.deny(
+                                DenyKind::NumericBound,
+                                format!(
+                                    "field {selector} value {text} is outside [{}, {}]",
+                                    bound.min, bound.max
+                                ),
+                                5,
+                                digest.clone(),
+                            ));
+                        }
+                    }
+                    JsonValue::Number(number) => {
+                        if !number.is_finite() {
+                            return Some(self.deny(
+                                DenyKind::InvalidType,
+                                format!("field {selector} must be a finite number"),
+                                5,
+                                digest.clone(),
+                            ));
+                        }
+                        if !bound.contains(*number) {
+                            return Some(self.deny(
+                                DenyKind::NumericBound,
+                                format!(
+                                    "field {selector} value {number} is outside [{}, {}]",
+                                    bound.min, bound.max
+                                ),
+                                5,
+                                digest.clone(),
+                            ));
+                        }
+                    }
+                    _ => {
                         return Some(self.deny(
                             DenyKind::InvalidType,
-                            format!("field {selector} must be a finite number"),
-                            5,
-                            digest.clone(),
-                        ));
-                    };
-                    if !bound.contains(number) {
-                        return Some(self.deny(
-                            DenyKind::NumericBound,
-                            format!(
-                                "field {selector} value {number} is outside [{}, {}]",
-                                bound.min, bound.max
-                            ),
+                            format!("field {selector} must be a number"),
                             5,
                             digest.clone(),
                         ));
                     }
-                }
-                Some(_) => {
-                    return Some(self.deny(
-                        DenyKind::InvalidType,
-                        format!("field {selector} must be a number"),
-                        5,
-                        digest.clone(),
-                    ));
                 }
             }
         }
         for (selector, regex) in &compiled_rule.compiled_patterns {
-            match select(input.args, selector) {
-                None => continue,
-                Some(JsonValue::String(text)) => {
-                    if !regex.is_match(text) {
+            let values: Vec<&JsonValue> = if selector_has_wildcard(selector) {
+                select_all(input.args, selector).0
+            } else {
+                match select(input.args, selector) {
+                    Some(v) => vec![v],
+                    None => continue,
+                }
+            };
+            for val in values {
+                match val {
+                    JsonValue::String(text) => {
+                        if !regex.is_match(text) {
+                            return Some(self.deny(
+                                DenyKind::RegexMismatch,
+                                format!(
+                                    "field {selector} value {text:?} does not match its pattern"
+                                ),
+                                5,
+                                digest.clone(),
+                            ));
+                        }
+                    }
+                    _ => {
                         return Some(self.deny(
-                            DenyKind::RegexMismatch,
-                            format!("field {selector} value {text:?} does not match its pattern"),
+                            DenyKind::InvalidType,
+                            format!("field {selector} must be a string"),
                             5,
                             digest.clone(),
                         ));
                     }
                 }
-                Some(_) => {
+            }
+        }
+        // SLK-11: required selectors must resolve on every branch.
+        if let Some(required) = &compiled_rule.rule.required_fields {
+            for selector in required {
+                let satisfied = if selector_has_wildcard(selector) {
+                    let (values, missing) = select_all(input.args, selector);
+                    !values.is_empty() && missing == 0
+                } else {
+                    select(input.args, selector).is_some()
+                };
+                if !satisfied {
                     return Some(self.deny(
-                        DenyKind::InvalidType,
-                        format!("field {selector} must be a string"),
+                        DenyKind::MissingRequired,
+                        format!("required field {selector} is missing"),
                         5,
                         digest.clone(),
                     ));
@@ -3157,6 +4538,30 @@ impl CompiledPolicy {
 /// prevents `/public` from matching `/public-evil/x`.
 #[must_use]
 pub fn path_has_prefix(value: &str, prefix: &str) -> bool {
+    // SLK-13: Windows prefixes (drive-letter / UNC) match with `\\` or `/`
+    // separators and ASCII-case-insensitively, as Windows itself resolves
+    // them; the boundary rule still applies (`C:\\public` does not match
+    // `C:\\public-evil\\x`). POSIX prefixes keep exact matching.
+    if is_windows_path(prefix) {
+        if !is_windows_path(value) {
+            return false;
+        }
+        let value_n = normalize_windows_path(value);
+        // `C:\\public\\` and `C:\\public` name the same root directory.
+        let prefix_n = normalize_windows_path(prefix)
+            .trim_end_matches('/')
+            .to_string();
+        if value_n == prefix_n {
+            return true;
+        }
+        if prefix_n.ends_with('/') {
+            return value_n.starts_with(&prefix_n);
+        }
+        return match value_n.strip_prefix(&prefix_n) {
+            Some(rest) => rest.starts_with('/'),
+            None => false,
+        };
+    }
     if value == prefix {
         return true;
     }
@@ -3167,6 +4572,61 @@ pub fn path_has_prefix(value: &str, prefix: &str) -> bool {
         Some(rest) => rest.starts_with('/'),
         None => false,
     }
+}
+
+/// SLK-13: `C:\\...` / `C:/...` drive-absolute or `\\\\server\\share\\...`
+/// UNC path. Drive-relative (`C:foo`) and device paths (`\\\\.\\`,
+/// `\\\\?\\`) are deliberately NOT legitimate roots.
+fn is_windows_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return true;
+    }
+    if let Some(rest) = path
+        .strip_prefix("\\\\")
+        .or_else(|| path.strip_prefix("//"))
+    {
+        // UNC needs server + share; `\\\\.\\` / `\\\\?\\` are device paths.
+        let mut parts = rest.split(['\\', '/']);
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        return !server.is_empty() && server != "." && server != "?" && !share.is_empty();
+    }
+    false
+}
+
+/// SLK-13: separator- and case-normalized form for Windows comparison.
+fn normalize_windows_path(path: &str) -> String {
+    path.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// SLK-13: true when `path`'s Windows root (drive letter, or UNC
+/// server+share) is the root of at least one configured prefix. A Windows
+/// path under an unconfigured root stays denied by the strict check.
+fn windows_root_is_configured(path: &str, prefixes: &[String]) -> bool {
+    if !is_windows_path(path) {
+        return false;
+    }
+    let root = |p: &str| -> String {
+        let n = normalize_windows_path(p);
+        if n.starts_with("//") {
+            // //server/share
+            let mut parts = n.strip_prefix("//").unwrap_or(&n).split('/');
+            let server = parts.next().unwrap_or("");
+            let share = parts.next().unwrap_or("");
+            format!("//{server}/{share}")
+        } else {
+            n[..2].to_string() // drive, e.g. "c:"
+        }
+    };
+    let path_root = root(path);
+    prefixes
+        .iter()
+        .any(|prefix| is_windows_path(prefix) && root(prefix) == path_root)
 }
 
 /// Compute the RFC 8785 (JCS) SHA-256 hex digest of a policy JSON document
@@ -3204,8 +4664,22 @@ pub fn verify_policy_digest(raw_json: &str, expected_hex: &str) -> Result<String
 
 /// Verify that `path` resolves on the local filesystem to a canonical path
 /// whose ancestor is one of the canonicalized allowed `prefixes` (D-5 / PDF §3.4).
+///
+/// SLK-13 same-host restriction: this resolves against the filesystem of
+/// the host running selektron. It is only meaningful when the audited
+/// server shares that filesystem; for a remote/containerized server the
+/// lexical prefix check is the applicable confinement and
+/// `canonicalize_paths` must not be enabled (it would resolve the wrong
+/// tree, or fail closed on paths that do not exist locally).
+///
+/// SLK-13 new files: a not-yet-existing target is accepted when its
+/// nearest existing ancestor canonicalizes inside a prefix root and every
+/// remaining component is a plain name (no `..`/root components — the
+/// lexical check already denied those, this is defense in depth). A
+/// symlinked ancestor escaping the root still denies, because the
+/// ancestor itself is canonicalized.
 fn verify_canonical_confinement(path: &str, prefixes: &[String]) -> Result<(), String> {
-    let canonical_target = std::fs::canonicalize(std::path::Path::new(path))
+    let canonical_target = canonicalize_with_new_tail(std::path::Path::new(path))
         .map_err(|e| format!("canonical path resolution failed (fail-closed): {e}"))?;
     for prefix in prefixes {
         if let Ok(canonical_root) = std::fs::canonicalize(std::path::Path::new(prefix)) {
@@ -3217,12 +4691,64 @@ fn verify_canonical_confinement(path: &str, prefixes: &[String]) -> Result<(), S
     Err("canonicalized path escapes all allowed prefix roots (possible symlink escape)".to_string())
 }
 
+/// SLK-13: canonicalize `path`, or — when the tail does not exist yet —
+/// canonicalize the nearest existing ancestor and re-append the plain-name
+/// tail lexically. Fails closed when no ancestor exists or the tail holds
+/// a non-name component.
+fn canonicalize_with_new_tail(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Ok(canonical);
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut ancestor = path;
+    loop {
+        match ancestor.file_name() {
+            Some(name) => tail.push(name.to_os_string()),
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no existing ancestor to canonicalize (fail-closed)",
+                ));
+            }
+        }
+        let Some(parent) = ancestor.parent() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no existing ancestor to canonicalize (fail-closed)",
+            ));
+        };
+        if let Ok(mut canonical) = std::fs::canonicalize(parent) {
+            for component in tail.iter().rev() {
+                let component = component.to_string_lossy();
+                if component == ".." || component == "." || component.contains(['/', '\\']) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "non-name component in new-file tail (fail-closed)",
+                    ));
+                }
+                canonical.push(component.as_ref());
+            }
+            return Ok(canonical);
+        }
+        ancestor = parent;
+    }
+}
+
 /// Lexical traversal/device check for a path value, including iterative
 /// percent-decoding (up to 4 rounds) to block `%2e%2e`, `..%2f`, `%252e`,
 /// `%00` and `..;` bypasses (A-04).
 #[must_use]
 pub fn path_traversal_reason(path: &str) -> Option<String> {
-    if let Some(reason) = lexical_traversal_check(path) {
+    path_traversal_reason_configured(path, false)
+}
+
+/// SLK-13: as [`path_traversal_reason`], but `allow_windows_root` permits
+/// a drive-letter/UNC root (the caller verified that root is configured
+/// in `path_prefixes`). `..`, `..;`, NUL and percent-encoded traversal
+/// stay denied either way; mixed separators are denied only for
+/// non-Windows paths, since Windows resolves both.
+fn path_traversal_reason_configured(path: &str, allow_windows_root: bool) -> Option<String> {
+    if let Some(reason) = lexical_traversal_check(path, allow_windows_root) {
         return Some(reason);
     }
     // V9-PERF fast path: 99.9% of paths contain no `%` byte -> zero allocations.
@@ -3242,7 +4768,7 @@ pub fn path_traversal_reason(path: &str) -> Option<String> {
         if decoded == current {
             break;
         }
-        if let Some(reason) = lexical_traversal_check(&decoded) {
+        if let Some(reason) = lexical_traversal_check(&decoded, allow_windows_root) {
             return Some(format!("encoded {reason}"));
         }
         if !decoded.as_bytes().contains(&b'%') {
@@ -3253,19 +4779,32 @@ pub fn path_traversal_reason(path: &str) -> Option<String> {
     None
 }
 
-fn lexical_traversal_check(path: &str) -> Option<String> {
+fn lexical_traversal_check(path: &str, allow_windows_root: bool) -> Option<String> {
     if path.contains('\0') {
         return Some("NUL byte in path".to_string());
     }
-    if path.contains('/') && path.contains('\\') {
-        return Some("mixed path separators".to_string());
-    }
-    if path.starts_with("\\\\") {
+    // SLK-13: device paths are never a legitimate configured root.
+    if path.starts_with("\\\\.\\")
+        || path.starts_with("\\\\?\\")
+        || path.starts_with("//./")
+        || path.starts_with("//?/")
+    {
         return Some("UNC/device path prefix".to_string());
     }
-    let bytes = path.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Some("drive-letter prefix".to_string());
+    if allow_windows_root && is_windows_path(path) {
+        // Root verified configured by the caller; only the segment checks
+        // below (`..`, `..;`) still apply.
+    } else {
+        if path.contains('/') && path.contains('\\') {
+            return Some("mixed path separators".to_string());
+        }
+        if path.starts_with("\\\\") || path.starts_with("//") {
+            return Some("UNC/device path prefix".to_string());
+        }
+        let bytes = path.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Some("drive-letter prefix".to_string());
+        }
     }
     for segment in path.split(['/', '\\']) {
         if segment == ".." || segment.starts_with("..;") {
@@ -3499,8 +5038,9 @@ fn validate_normalized_host(trimmed: &str) -> Result<(), &'static str> {
     }
     // Non-IPv6 hostnames: reject empty DNS labels (`..`, leading `.`), WHATWG
     // forbidden host code points, replacement char U+FFFD, and Private Use
-    // Area code points. Underscore `_` is permitted in the standard profile
-    // for internal container/service hostnames (e.g. `my_service.internal`).
+    // Area code points. Underscore `_` is permitted syntactically in
+    // hostnames (e.g. `my_service.example.com`); internal suffixes such as
+    // `.internal` are denied separately by SLK-08 classification.
     for label in trimmed.split('.') {
         if label.is_empty() {
             return Err("contains empty DNS label in host");
@@ -4116,7 +5656,11 @@ mod tests {
             Decision::Deny { reason, .. } => panic!("must allow, denied: {}", reason.message),
         }
         // A custom reserved key from the policy is stripped too.
-        let engine = policy(r#"{"policy_version": 1, "reserved_keys": ["_internal"]}"#);
+        let engine = policy(
+            // SLK-10 spec correction: reserved_keys alone is not a tool
+            // gate; permissive mode requires the explicit opt-in.
+            r#"{"policy_version": 1, "reserved_keys": ["_internal"], "permissive_allow_all_tools": true}"#,
+        );
         let call = args(r#"{"_internal": 1, "ok": 2}"#);
         match engine.evaluate(&input("any_tool", &call)) {
             Decision::Allow { sanitized_args, .. } => {
@@ -4478,7 +6022,11 @@ mod tests {
 
     #[test]
     fn reserved_keys_case_insensitive_stage3_name_mismatch_policy_digest_and_selector_cap() {
-        let engine = policy(r#"{"policy_version": 1, "reserved_keys": ["_internal"]}"#);
+        let engine = policy(
+            // SLK-10 spec correction: reserved_keys alone is not a tool
+            // gate; permissive mode requires the explicit opt-in.
+            r#"{"policy_version": 1, "reserved_keys": ["_internal"], "permissive_allow_all_tools": true}"#,
+        );
         let call = args(r#"{"_SELEKTRON_APPROVAL": true, "_INTERNAL": 1, "ok": 2}"#);
         match engine.evaluate(&input("any", &call)) {
             Decision::Allow { sanitized_args, .. } => {
@@ -4496,11 +6044,14 @@ mod tests {
             name: "fetch_url".to_string(),
             description: "Fetch".to_string(),
             input_schema: JsonValue::Object(vec![]),
+            extra_fields: JsonValue::Object(Vec::new()),
         };
         let d = crate::manifest::tool_digest(&def).unwrap();
         let manifest = crate::manifest::Manifest {
-            manifest_version: 1,
+            // SLK-06 spec correction: manifest schema is now v2.
+            manifest_version: crate::manifest::MANIFEST_VERSION,
             tools: vec![crate::manifest::pin_from_definition(&def, &d)],
+            surface: Default::default(),
         };
         let call = args("{}");
         assert!(matches!(
@@ -5303,6 +6854,10 @@ mod tests {
             "http://l\u{F08F}calhost/",
             "http/10.0.0.5/",
             "http://169.254.1690x.254/",
+            // Correção de spec SLK-08: `.internal` era ALLOW (controle
+            // Option B de `_`); nome interno agora nega s4. O `_` segue
+            // permitido sintaticamente — quem nega é o sufixo interno.
+            "http://my_service.internal/api",
         ] {
             let call = JsonValue::Object(vec![(
                 "url".to_string(),
@@ -5313,12 +6868,13 @@ mod tests {
                 "Option B / Item 6 {denied:?} must DENY"
             );
         }
-        // Standard profile controls: public IPs, bare hosts, valid ports, and `_` in hostnames.
+        // Standard profile controls: public IPs, bare hosts, valid ports, and `_` in hostnames
+        // (SLK-08: `my_service.internal` moved to the denied list above).
         for allowed in [
             "http://8.8.8.8/",
             "http://8.8.8.8:80/",
             "https://example.com:443/ok",
-            "http://my_service.internal/api",
+            "http://my_service.example.com/api",
             "8.8.8.8",
             "example.com",
             "http://%38%2e%38%2e%38%2e%38/",
@@ -5644,11 +7200,13 @@ mod tests {
             name: format!("t_AKIA_name_{aws}"),
             description: "helper".to_string(),
             input_schema: args(r#"{"type": "object", "properties": {}}"#),
+            extra_fields: JsonValue::Object(Vec::new()),
         };
         let def2 = ToolDefinition {
             name: format!("t_ghp_name_{ghp}"),
             description: "helper".to_string(),
             input_schema: args(r#"{"type": "object", "properties": {}}"#),
+            extra_fields: JsonValue::Object(Vec::new()),
         };
         let d1 = tool_digest(&def1).unwrap();
         let d2 = tool_digest(&def2).unwrap();
@@ -5658,8 +7216,11 @@ mod tests {
                 crate::manifest::pin_from_definition(&def1, &d1),
                 crate::manifest::pin_from_definition(&def2, &d2),
             ],
+            surface: Default::default(),
         };
-        let permissive = policy(r#"{"policy_version": 1}"#);
+        // SLK-10 spec correction: permissive mode now requires the
+        // explicit opt-in; this test's subject is stage-3 pin matching.
+        let permissive = policy(r#"{"policy_version": 1, "permissive_allow_all_tools": true}"#);
         let empty = args("{}");
         assert!(permissive
             .evaluate(&EvaluationInput {
@@ -5694,6 +7255,7 @@ mod tests {
             deny_tools: Some(vec![def2.name.clone()]),
             tool_rules: None,
             reserved_keys: None,
+            permissive_allow_all_tools: false,
         }
         .into_compiled()
         .unwrap();

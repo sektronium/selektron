@@ -3,7 +3,7 @@
 //! [`findings_to_sarif`] converts findings into a SARIF document whose
 //! `tool.driver.version` is the `selektron-core` crate version and where
 //! **every** result carries a `locations` entry (anchored to the
-//! caller-supplied [`Location`]); a finding cannot exist without a location,
+//! caller-supplied [`crate::audit::Location`]); a finding cannot exist without a location,
 //! so this is enforced by construction, not by a runtime check.
 //!
 //! CWE mappings (defensible, standard MITRE CWEs; see `API.md`):
@@ -18,7 +18,7 @@
 
 use crate::audit::{
     Finding, ALL_RULE_IDS, RULE_ARG_POLICY_VIOLATION, RULE_AUDIT_FINDING, RULE_INTAKE_ERROR,
-    RULE_SSRF_BLOCKED_IP, RULE_TOOL_DRIFT,
+    RULE_POLICY_SELF_TEST, RULE_SSRF_BLOCKED_IP, RULE_TOOL_DRIFT,
 };
 use crate::error::CoreError;
 use serde::Serialize;
@@ -161,7 +161,7 @@ fn cwe_tag(cwe: &str) -> String {
     }
 }
 
-const RULE_DESCRIPTORS: [RuleDescriptor; 5] = [
+const RULE_DESCRIPTORS: [RuleDescriptor; 6] = [
     RuleDescriptor {
         id: RULE_TOOL_DRIFT,
         short: "Tool definition drifted from its pin",
@@ -200,6 +200,14 @@ const RULE_DESCRIPTORS: [RuleDescriptor; 5] = [
         full: "A protocol failure, duplicate tool names in pagination, an MCP revision outside the allowlist, or a response exceeding the 4 MiB cap.",
         default_level: "error",
         security_severity: "7.0",
+        cwe: "CWE-20",
+    },
+    RuleDescriptor {
+        id: RULE_POLICY_SELF_TEST,
+        short: "Policy self-test note",
+        full: "Outcome of evaluating selektron's own synthetic probe against the local policy engine (SLK-04). Not a server finding: a denied exploit probe is the policy working as configured. Always a SARIF note and excluded from --fail-on.",
+        default_level: "note",
+        security_severity: "0.0",
         cwe: "CWE-20",
     },
 ];
@@ -375,9 +383,9 @@ mod tests {
         let run = &parsed["runs"][0];
         assert_eq!(run["tool"]["driver"]["name"], "selektron");
         assert_eq!(run["tool"]["driver"]["version"], TOOL_VERSION);
-        assert_eq!(run["tool"]["driver"]["version"], "0.1.0");
+        assert_eq!(run["tool"]["driver"]["version"], TOOL_VERSION);
         let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 5);
+        assert_eq!(rules.len(), 6);
         let results = run["results"].as_array().unwrap();
         assert_eq!(results.len(), 5);
         for (i, result) in results.iter().enumerate() {
@@ -410,12 +418,14 @@ mod tests {
         let json = sarif_to_json_compact(&doc).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["runs"][0]["results"].as_array().unwrap().len(), 0);
+        // SLK-04: 6 rules since selektron/policy-self-test (probe-denial
+        // self-test notes) joined the driver rule list.
         assert_eq!(
             parsed["runs"][0]["tool"]["driver"]["rules"]
                 .as_array()
                 .unwrap()
                 .len(),
-            5
+            6
         );
     }
 

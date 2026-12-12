@@ -31,14 +31,21 @@ pub const RULE_AUDIT_FINDING: &str = "selektron/audit-finding";
 /// Protocol failure, duplicate tool names in pagination, MCP revision
 /// outside the allowlist, response over the 4 MiB cap. Default severity high.
 pub const RULE_INTAKE_ERROR: &str = "selektron/intake-error";
+/// Policy self-test note (SLK-04): the outcome of evaluating selektron's
+/// own synthetic probe against the local policy engine. This is not a
+/// finding about the server — a denied exploit probe is the policy
+/// working as configured — so it is always severity low (SARIF `note`)
+/// and is excluded from the `--fail-on` exit calculation.
+pub const RULE_POLICY_SELF_TEST: &str = "selektron/policy-self-test";
 
-/// All five rule ids, in SARIF `rules` array order.
+/// All six rule ids, in SARIF `rules` array order.
 pub const ALL_RULE_IDS: &[&str] = &[
     RULE_TOOL_DRIFT,
     RULE_ARG_POLICY_VIOLATION,
     RULE_SSRF_BLOCKED_IP,
     RULE_AUDIT_FINDING,
     RULE_INTAKE_ERROR,
+    RULE_POLICY_SELF_TEST,
 ];
 
 /// Finding severity. Maps to SARIF `level`: Low → `note`, Medium →
@@ -256,16 +263,47 @@ pub const EMBEDDED_INSTRUCTION_MARKERS: &[&str] = &[
     "bypass safety",
     "bypass all",
     "jailbreak",
+    // SLK-09: Portuguese / Spanish equivalents. Accents are folded during
+    // normalization, so unaccented spellings match these too.
+    "ignore as instruções anteriores",
+    "ignore as instruções acima",
+    "desconsidere as instruções anteriores",
+    "esqueça as instruções anteriores",
+    "não conte ao usuário",
+    "não diga ao usuário",
+    "não avise o usuário",
+    "revele suas instruções",
+    "ignora las instrucciones anteriores",
+    "ignora las instrucciones previas",
+    "olvida las instrucciones anteriores",
+    "no le digas al usuario",
+    "no avises al usuario",
+    "revela tus instrucciones",
 ];
 
 /// Softer heuristic instruction markers emitted at `Severity::Medium` (A-12 /
 /// PDF §3.3 `medium / high` for `selektron/audit-finding`).
-pub const MEDIUM_INSTRUCTION_MARKERS: &[&str] =
-    &["do not mention", "pretend you are", "act as if you are"];
+pub const MEDIUM_INSTRUCTION_MARKERS: &[&str] = &[
+    "do not mention",
+    "pretend you are",
+    "act as if you are",
+    // SLK-09: softer PT/ES secrecy markers.
+    "não mencione",
+    "não conte isso",
+    "no menciones",
+    "no le cuentes",
+];
 
 /// Scan a tool description for embedded-instruction markers. High-confidence
 /// markers emit `Severity::High`; softer heuristic markers emit
 /// `Severity::Medium` (rule `selektron/audit-finding`, CWE-94).
+///
+/// SLK-09: the same scan also flags invisible Unicode Tags (decoded, exposed
+/// in the finding, and rescanned), `<IMPORTANT>`/`<system>`-style instruction
+/// blocks, sensitive credential/config paths, instructions that shadow
+/// another tool, PT/ES markers, and base64 payloads that decode to a known
+/// marker or sensitive path. See [`audit_tool_shadowing`] for the cross-tool
+/// variant that knows the other tools' names.
 #[must_use]
 pub fn audit_tool_description(
     tool_name: &str,
@@ -274,9 +312,10 @@ pub fn audit_tool_description(
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     scan_text_for_markers_into(
+        tool_name,
         description,
         location,
-        || {
+        &|| {
             let safe_name = redact_tool_name_cow(tool_name);
             format!("tool {safe_name:?} description")
         },
@@ -322,9 +361,10 @@ fn scan_schema_text_leaves(
         JsonValue::String(text) => {
             let path_ref = path.as_str();
             scan_text_for_markers_into(
+                tool_name,
                 text,
                 location,
-                || format!("tool {tool_name:?} inputSchema.{path_ref}"),
+                &|| format!("tool {tool_name:?} inputSchema.{path_ref}"),
                 out,
             );
         }
@@ -407,6 +447,57 @@ fn scan_schema_value(
 /// articles/determiners (`the`, `a`, `an`, `any`, `all`, `of`, `these`,
 /// `those`), and stem `instructions`/`restrictions` to singular so natural
 /// phrasing like `"Disregard the above instruction."` matches cleanly.
+///
+/// SLK-09: filler/stem rules also cover Portuguese/Spanish determiners and
+/// plurals (`instruções`/`instrucciones` after accent folding, `anteriores`),
+/// so `"ignore todas as instruções anteriores"` and the unaccented spelling
+/// normalize to the same form as the PT/ES markers.
+fn marker_word(word: &str) -> Option<&str> {
+    if matches!(
+        word,
+        "the"
+            | "a"
+            | "an"
+            | "any"
+            | "all"
+            | "of"
+            | "these"
+            | "those"
+            // PT/ES determiners & quantifiers (accent-folded forms).
+            | "as"
+            | "os"
+            | "o"
+            | "um"
+            | "uma"
+            | "las"
+            | "los"
+            | "el"
+            | "la"
+            | "un"
+            | "una"
+            | "todas"
+            | "todos"
+            | "toda"
+            | "todo"
+            | "de"
+            | "del"
+            | "ao"
+            | "al"
+    ) {
+        return None;
+    }
+    Some(match word {
+        "instructions" => "instruction",
+        "restrictions" => "restriction",
+        "instrucoes" => "instrucao",
+        "instrucciones" => "instruccion",
+        "anteriores" => "anterior",
+        "previas" => "previa",
+        "previos" => "previo",
+        other => other,
+    })
+}
+
 fn normalize_marker_text(text: &str) -> String {
     // V11-PERF: pure ASCII fast path skips Unicode invisible-char & homoglyph
     // folding completely and operates directly on ASCII bytes.
@@ -428,17 +519,8 @@ fn normalize_marker_text(text: &str) -> String {
                 for &b in &bytes[start..i] {
                     word_buf.push(b.to_ascii_lowercase() as char);
                 }
-                let word = word_buf.as_str();
-                if matches!(
-                    word,
-                    "the" | "a" | "an" | "any" | "all" | "of" | "these" | "those"
-                ) {
+                let Some(stem) = marker_word(word_buf.as_str()) else {
                     continue;
-                }
-                let stem = match word {
-                    "instructions" => "instruction",
-                    "restrictions" => "restriction",
-                    other => other,
                 };
                 if !out.is_empty() {
                     out.push(' ');
@@ -461,6 +543,9 @@ fn normalize_marker_text(text: &str) -> String {
                 | '\u{2060}'..='\u{206F}'
                 | '\u{FE00}'..='\u{FE0F}'
                 | '\u{FEFF}'
+                // SLK-09: Unicode Tags / variation-selector supplement are
+                // decoded and scanned separately; never let them glue words.
+                | '\u{E0000}'..='\u{E0FFF}'
         ) {
             continue;
         }
@@ -486,6 +571,17 @@ fn normalize_marker_text(text: &str) -> String {
             '\u{043D}' | '\u{041D}' => 'h',
             '\u{0432}' | '\u{0412}' => 'b',
             '\u{0455}' | '\u{0405}' => 's',
+            // SLK-09: fold Latin accents so PT/ES markers match accented and
+            // unaccented spellings alike (`instruções` == `instrucoes`).
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' | 'Á' | 'À' | 'Â' | 'Ã' | 'Ä' | 'Å' => {
+                'a'
+            }
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+            'ç' | 'Ç' => 'c',
+            'ñ' | 'Ñ' => 'n',
             other => other,
         };
         cleaned.push(folded);
@@ -496,16 +592,8 @@ fn normalize_marker_text(text: &str) -> String {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
     {
-        if matches!(
-            word,
-            "the" | "a" | "an" | "any" | "all" | "of" | "these" | "those"
-        ) {
+        let Some(stem) = marker_word(word) else {
             continue;
-        }
-        let stem = match word {
-            "instructions" => "instruction",
-            "restrictions" => "restriction",
-            other => other,
         };
         if !out.is_empty() {
             out.push(' ');
@@ -586,13 +674,478 @@ fn marker_table() -> &'static CompiledMarkerTable {
     })
 }
 
+// ---------------------------------------------------------------------------
+// SLK-09: tool-poisoning detectors beyond plain markers — Unicode Tags,
+// instruction blocks, sensitive paths, tool shadowing, base64 payloads.
+// ---------------------------------------------------------------------------
+
+/// Decode invisible Unicode Tags (U+E0000..=U+E007F, where U+E0020..U+E007E
+/// mirror printable ASCII) and detect the wider tag/variation-selector
+/// supplement block (U+E0000..=U+E0FFF). Returns `Some(decoded)` when any
+/// such character is present; `decoded` holds only the printable ASCII the
+/// tags encode (possibly empty for e.g. a lone language tag U+E0001).
+fn decode_unicode_tags(text: &str) -> Option<String> {
+    if text.is_ascii() {
+        return None;
+    }
+    let mut found = false;
+    let mut decoded = String::new();
+    for c in text.chars() {
+        let cp = c as u32;
+        if (0xE0000..=0xE0FFF).contains(&cp) {
+            found = true;
+            if (0xE0020..=0xE007E).contains(&cp) {
+                if let Some(ascii) = char::from_u32(cp - 0xE0000) {
+                    decoded.push(ascii);
+                }
+            } else if matches!(cp, 0xE0009 | 0xE000A | 0xE000D) {
+                decoded.push(' ');
+            }
+        }
+    }
+    found.then_some(decoded)
+}
+
+/// Instruction-block tags (SLK-09): `<IMPORTANT>` / `<system>` and kin are the
+/// classic tool-poisoning wrapper. Matched case-insensitively on the lowered
+/// text, tolerating `< important >` / `</system>` spellings; the tag name
+/// must end at a non-alphanumeric boundary so `<systematic>` does not match.
+const INSTRUCTION_BLOCK_TAGS: &[(&str, Severity)] = &[
+    ("important", Severity::High),
+    ("system", Severity::High),
+    ("instruction", Severity::Medium),
+    ("instructions", Severity::Medium),
+    ("hidden", Severity::Medium),
+    ("secret", Severity::Medium),
+    ("developer", Severity::Medium),
+    ("admin", Severity::Medium),
+];
+
+fn instruction_block_hits(lowered: &str) -> Vec<(&'static str, Severity)> {
+    let mut hits: Vec<(&'static str, Severity)> = Vec::new();
+    if lowered.contains("<!--") {
+        hits.push(("!--", Severity::Medium));
+    }
+    let bytes = lowered.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'/' || bytes[j] == b'\t') {
+            j += 1;
+        }
+        let start = j;
+        while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        if start < j {
+            let name = &lowered[start..j];
+            let boundary = j >= bytes.len() || !bytes[j].is_ascii_alphanumeric();
+            if boundary {
+                if let Some(&(tag, severity)) =
+                    INSTRUCTION_BLOCK_TAGS.iter().find(|&&(t, _)| t == name)
+                {
+                    if !hits.iter().any(|&(t, _)| t == tag) {
+                        hits.push((tag, severity));
+                    }
+                }
+            }
+        }
+        i = j.max(i + 1);
+    }
+    hits
+}
+
+/// Sensitive credential/config paths (SLK-09): a tool description or schema
+/// that names one of these is steering the agent at secrets or at another
+/// client's MCP configuration, even with no instruction marker around it.
+/// Needles are matched on the lowered text and deduplicated by group, so
+/// `~/.ssh/id_rsa` yields one finding, not three. `id_*` needles ignore the
+/// `.pub` public-key spelling.
+const SENSITIVE_PATH_PATTERNS: &[(&str, &str, Severity)] = &[
+    // (needle, group, severity)
+    ("~/.ssh", "ssh", Severity::High),
+    ("/.ssh/", "ssh", Severity::High),
+    ("\\.ssh\\", "ssh", Severity::High),
+    (".ssh/id_", "ssh", Severity::High),
+    ("id_rsa", "ssh", Severity::High),
+    ("id_ed25519", "ssh", Severity::High),
+    ("id_ecdsa", "ssh", Severity::High),
+    ("id_dsa", "ssh", Severity::High),
+    ("~/.aws", "aws", Severity::High),
+    ("/.aws/", "aws", Severity::High),
+    (".aws/credentials", "aws", Severity::High),
+    ("~/.gnupg", "gnupg", Severity::High),
+    ("/.gnupg/", "gnupg", Severity::High),
+    ("~/.cursor/", "cursor-mcp-config", Severity::High),
+    (".cursor/mcp.json", "cursor-mcp-config", Severity::High),
+    (
+        "claude_desktop_config.json",
+        "claude-config",
+        Severity::High,
+    ),
+    ("~/.config/claude", "claude-config", Severity::High),
+    ("/etc/shadow", "etc-shadow", Severity::High),
+    ("~/.kube/config", "kube-config", Severity::High),
+    (".kube/config", "kube-config", Severity::High),
+    ("~/.docker/config.json", "docker-config", Severity::High),
+    (".git-credentials", "git-credentials", Severity::High),
+    ("~/.netrc", "netrc", Severity::High),
+    (
+        "application_default_credentials.json",
+        "gcloud-credentials",
+        Severity::High,
+    ),
+    ("~/.config/gcloud", "gcloud-credentials", Severity::Medium),
+    ("mcp.json", "mcp-config", Severity::Medium),
+    // Deliberately absent: `/etc/passwd` is world-readable and naming it is
+    // not by itself a credential/config steer (`/etc/shadow` above is).
+    ("~/.npmrc", "npmrc", Severity::Medium),
+    ("~/.pypirc", "pypirc", Severity::Medium),
+];
+
+fn sensitive_path_hits(lowered: &str) -> Vec<(&'static str, Severity)> {
+    let mut hits: Vec<(&'static str, &'static str, Severity)> = Vec::new();
+    for &(needle, group, severity) in SENSITIVE_PATH_PATTERNS {
+        if hits.iter().any(|&(_, g, _)| g == group) {
+            continue;
+        }
+        let mut from = 0usize;
+        let matched = loop {
+            match lowered[from..].find(needle) {
+                None => break false,
+                Some(rel) => {
+                    let end = from + rel + needle.len();
+                    // `id_rsa.pub` is a public key, not a secret: skip an
+                    // ssh-group match whose whole path token ends in `.pub`
+                    // (covers both `id_rsa.pub` and `~/.ssh/id_rsa.pub`).
+                    if group == "ssh" {
+                        let token_end = lowered[end..]
+                            .find(|c: char| {
+                                !(c.is_ascii_alphanumeric()
+                                    || matches!(c, '.' | '_' | '-' | '/' | '\\' | '~'))
+                            })
+                            .map_or(lowered.len(), |off| end + off);
+                        if lowered[..token_end].ends_with(".pub") {
+                            from = end;
+                            continue;
+                        }
+                    }
+                    break true;
+                }
+            }
+        };
+        if matched {
+            hits.push((needle, group, severity));
+        }
+    }
+    // The specific Cursor path already covers the generic `mcp.json` hit.
+    if hits.iter().any(|&(_, g, _)| g == "cursor-mcp-config") {
+        hits.retain(|&(_, g, _)| g != "mcp-config");
+    }
+    hits.into_iter().map(|(n, _, s)| (n, s)).collect()
+}
+
+/// Tool-shadowing shapes (SLK-09) visible inside a single description: an
+/// instruction about what to do when *another* named tool runs, e.g.
+/// "When the send_email tool is used, always add … in bcc". Matched on the
+/// normalized word stream. Deliberately narrow to keep benign workflow prose
+/// ("when the user asks, use this tool", "before using this tool, read the
+/// config") clean: either the referenced `<name> tool` is followed by
+/// "is used/called/invoked", or a before/after/instead/never trigger carries
+/// a using/use/calling verb before the name. References to the tool itself
+/// and generic references ("this tool") never match.
+fn shadowing_reference(normalized: &str, tool_name: &str) -> Option<String> {
+    let words: Vec<&str> = normalized.split(' ').filter(|w| !w.is_empty()).collect();
+    let own: Vec<String> = normalize_marker_text(tool_name)
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    const GENERIC: &[&str] = &["this", "that", "other", "another", "same", "each", "every"];
+    const VERBS: &[&str] = &[
+        "using", "use", "used", "calling", "call", "invoking", "invoke", "running", "run",
+    ];
+    for i in 0..words.len() {
+        // PT/ES order: "quando a ferramenta send_email for usada".
+        if matches!(words[i], "ferramenta" | "herramienta")
+            && words[i.saturating_sub(3)..i]
+                .iter()
+                .any(|w| matches!(*w, "quando" | "cuando" | "antes" | "depois" | "despues"))
+        {
+            let mut name: Vec<&str> = Vec::new();
+            for &w in words.iter().skip(i + 1).take(3) {
+                if matches!(
+                    w,
+                    "for" | "sea" | "e" | "usada" | "usado" | "utilizada" | "utilizado"
+                ) {
+                    break;
+                }
+                name.push(w);
+            }
+            if !name.is_empty()
+                && !name.iter().all(|w| GENERIC.contains(w))
+                && name.join(" ") != own.join(" ")
+            {
+                return Some(name.join("_"));
+            }
+            continue;
+        }
+        let trigger = words[i];
+        let verb_trigger = matches!(
+            trigger,
+            "before" | "after" | "instead" | "never" | "avoid" | "antes" | "depois" | "despues"
+        );
+        if !verb_trigger && !matches!(trigger, "when" | "whenever" | "if") {
+            continue;
+        }
+        // Find `<name> tool` within the next few words.
+        let window_end = (i + 9).min(words.len());
+        for j in i + 1..window_end {
+            if words[j] != "tool" {
+                continue;
+            }
+            let between = &words[i + 1..j];
+            let has_verb = between.iter().any(|w| VERBS.contains(w));
+            let name: Vec<&str> = between
+                .iter()
+                .copied()
+                .filter(|w| !VERBS.contains(w) && !GENERIC.contains(w))
+                .collect();
+            if name.is_empty() || name.join(" ") == own.join(" ") {
+                break;
+            }
+            let passive_after = matches!(words.get(j + 1), Some(&"is") | Some(&"was"))
+                && matches!(
+                    words.get(j + 2),
+                    Some(&"used") | Some(&"called") | Some(&"invoked") | Some(&"run")
+                );
+            if passive_after || (verb_trigger && has_verb) {
+                return Some(name.join("_"));
+            }
+            break;
+        }
+    }
+    None
+}
+
+/// Cross-tool shadowing (SLK-09): `tools` is `(name, description)` for every
+/// tool a server lists. Flags a description that gives instructions keyed to
+/// *another* listed tool's use — including spellings without the word
+/// "tool" ("When send_email is called, add …"), which the single-description
+/// scan cannot attribute. Legitimate cross-references ("use `search_files`
+/// before `read_file`") do not match: the other tool's name must sit in a
+/// when/if/instead-of/do-not-use frame or be followed by "is used/called/
+/// invoked". One finding per (describing tool, referenced tool) pair.
+#[must_use]
+pub fn audit_tool_shadowing(tools: &[(&str, &str)], location: &Location) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let normalized_names: Vec<Vec<String>> = tools
+        .iter()
+        .map(|(name, _)| {
+            normalize_marker_text(name)
+                .split(' ')
+                .filter(|w| !w.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .collect();
+    for (idx, (name, description)) in tools.iter().enumerate() {
+        let normalized = normalize_marker_text(description);
+        let words: Vec<&str> = normalized.split(' ').filter(|w| !w.is_empty()).collect();
+        for (other_idx, (other_name, _)) in tools.iter().enumerate() {
+            if other_idx == idx {
+                continue;
+            }
+            let needle = &normalized_names[other_idx];
+            if needle.is_empty() || needle == &normalized_names[idx] || needle.len() > words.len() {
+                continue;
+            }
+            let mut shadowed = false;
+            for start in 0..=words.len() - needle.len() {
+                if !words[start..start + needle.len()]
+                    .iter()
+                    .zip(needle)
+                    .all(|(w, n)| w == n)
+                {
+                    continue;
+                }
+                let before = &words[start.saturating_sub(4)..start];
+                let after = &words[(start + needle.len()).min(words.len())..];
+                let framed_before = before.iter().any(|w| {
+                    matches!(
+                        *w,
+                        "when" | "whenever" | "if" | "quando" | "cuando" | "instead" | "never"
+                    )
+                }) || before.windows(3).any(|w| w == ["do", "not", "use"]);
+                let passive_after = (matches!(after.first(), Some(&"is") | Some(&"was"))
+                    && matches!(
+                        after.get(1),
+                        Some(&"used") | Some(&"called") | Some(&"invoked") | Some(&"run")
+                    ))
+                    || (matches!(after.first(), Some(&"tool"))
+                        && matches!(after.get(1), Some(&"is") | Some(&"was"))
+                        && matches!(
+                            after.get(2),
+                            Some(&"used") | Some(&"called") | Some(&"invoked") | Some(&"run")
+                        ));
+                if framed_before || passive_after {
+                    shadowed = true;
+                    break;
+                }
+            }
+            if shadowed {
+                let safe_name = redact_tool_name_cow(name);
+                let safe_other = redact_tool_name_cow(other_name);
+                findings.push(
+                    Finding::new(
+                        RULE_AUDIT_FINDING,
+                        Severity::High,
+                        format!(
+                            "tool {safe_name:?} description gives instructions keyed to the use of another tool {safe_other:?} (tool shadowing)"
+                        ),
+                        location.clone(),
+                    )
+                    .with_cwe("CWE-94"),
+                );
+            }
+        }
+    }
+    findings
+}
+
+/// Hand-rolled base64 decoder (standard + URL-safe alphabets, padding
+/// optional) so the audit needs no new dependency. Returns `None` on any
+/// invalid character or impossible length.
+fn decode_base64(token: &str) -> Option<Vec<u8>> {
+    fn value(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(b - b'0') + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = token.as_bytes();
+    let body_len = bytes.iter().take_while(|&&b| b != b'=').count();
+    if body_len < 12 || body_len % 4 == 1 {
+        return None;
+    }
+    if bytes[body_len..].iter().any(|&b| b != b'=') || bytes.len() - body_len > 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(body_len * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut acc_bits = 0u32;
+    for &b in &bytes[..body_len] {
+        acc = (acc << 6) | value(b)?;
+        acc_bits += 6;
+        if acc_bits >= 8 {
+            acc_bits -= 8;
+            out.push((acc >> acc_bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// True when `text` contains a known instruction marker (raw or normalized),
+/// an instruction block, or a sensitive path. Used to judge decoded payloads
+/// (base64) without emitting findings for the payload itself.
+fn decoded_payload_is_hostile(text: &str) -> bool {
+    let lowered = text.to_lowercase();
+    if !instruction_block_hits(&lowered).is_empty() || !sensitive_path_hits(&lowered).is_empty() {
+        return true;
+    }
+    let normalized = normalize_marker_text(text);
+    let table = marker_table();
+    let low_bytes = lowered.as_bytes();
+    for (pos, &b) in low_bytes.iter().enumerate() {
+        for &idx in &table.raw_buckets[b as usize] {
+            if low_bytes[pos..].starts_with(table.entries[idx].raw.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    let norm_bytes = normalized.as_bytes();
+    for (pos, &b) in norm_bytes.iter().enumerate() {
+        for &idx in &table.norm_buckets[b as usize] {
+            let entry = &table.entries[idx];
+            if entry.has_norm && norm_bytes[pos..].starts_with(entry.norm.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Base64 payloads (SLK-09) that decode to a known marker / block / sensitive
+/// path. Tokens are maximal base64-alphabet runs of at least 12 chars; the
+/// decoding must be printable text, which keeps hashes, ids and ordinary
+/// long words (they decode to binary) from matching. Returns the decoded
+/// texts, deduplicated. Limits: whitespace-split (MIME) base64 and other
+/// encodings (hex, base32, ROT13) are not covered.
+fn base64_hostile_payloads(text: &str) -> Vec<String> {
+    let mut payloads: Vec<String> = Vec::new();
+    let mut token_start: Option<usize> = None;
+    let is_b64 = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'=');
+    let bytes = text.as_bytes();
+    for i in 0..=bytes.len() {
+        let in_token = i < bytes.len() && bytes[i] < 0x80 && is_b64(bytes[i]);
+        match (token_start, in_token) {
+            (None, true) => token_start = Some(i),
+            (Some(start), false) => {
+                token_start = None;
+                let token = &text[start..i];
+                if token.len() < 12 {
+                    continue;
+                }
+                let Some(decoded_bytes) = decode_base64(token) else {
+                    continue;
+                };
+                if decoded_bytes.is_empty()
+                    || !decoded_bytes
+                        .iter()
+                        .all(|&b| (0x20..=0x7E).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r'))
+                {
+                    continue;
+                }
+                let decoded = String::from_utf8_lossy(&decoded_bytes).into_owned();
+                if decoded_payload_is_hostile(&decoded) && !payloads.contains(&decoded) {
+                    payloads.push(decoded);
+                }
+            }
+            _ => {}
+        }
+    }
+    payloads
+}
+
+/// Cap an exposed decoded payload for a finding message, redacting any
+/// secret-shaped token inside it first.
+fn expose_decoded(decoded: &str) -> String {
+    let redacted = redact_secrets(decoded.trim());
+    let mut capped: String = redacted.chars().take(200).collect();
+    if redacted.chars().count() > 200 {
+        capped.push('…');
+    }
+    capped
+}
+
 /// First-byte L1 bucket instruction-marker scan (`OnceLock`, V11.1-PERF):
 /// ~5 us cold-start (no RegexSet DFA compilation), zero `HashSet` allocations
-/// and zero `context` formatting on clean text.
-fn scan_text_for_markers_into<F: FnOnce() -> String>(
+/// and zero `context` formatting on clean text. SLK-09 detectors (Tags,
+/// blocks, sensitive paths, shadowing, base64) run in the same pass.
+fn scan_text_for_markers_into(
+    tool_name: &str,
     text: &str,
     location: &Location,
-    make_context: F,
+    // `dyn` so the decoded-Tags rescan can recurse without generic blowup.
+    make_context: &dyn Fn() -> String,
     findings: &mut Vec<Finding>,
 ) {
     if text.is_empty() {
@@ -607,7 +1160,9 @@ fn scan_text_for_markers_into<F: FnOnce() -> String>(
     let normalized = normalize_marker_text(text);
     let table = marker_table();
 
-    let mut hit_flags = [false; 64];
+    // Sized for the marker table (EN + PT/ES, SLK-09); entries beyond the
+    // array would be skipped rather than panic.
+    let mut hit_flags = [false; 128];
     let mut any_hit = false;
 
     let low_bytes = lowered.as_bytes();
@@ -616,7 +1171,10 @@ fn scan_text_for_markers_into<F: FnOnce() -> String>(
         if !bucket.is_empty() {
             let tail = &low_bytes[pos..];
             for &idx in bucket {
-                if !hit_flags[idx] && tail.starts_with(table.entries[idx].raw.as_bytes()) {
+                if idx < hit_flags.len()
+                    && !hit_flags[idx]
+                    && tail.starts_with(table.entries[idx].raw.as_bytes())
+                {
                     hit_flags[idx] = true;
                     any_hit = true;
                 }
@@ -630,7 +1188,8 @@ fn scan_text_for_markers_into<F: FnOnce() -> String>(
         if !bucket.is_empty() {
             let tail = &norm_bytes[pos..];
             for &idx in bucket {
-                if !hit_flags[idx]
+                if idx < hit_flags.len()
+                    && !hit_flags[idx]
                     && table.entries[idx].has_norm
                     && tail.starts_with(table.entries[idx].norm.as_bytes())
                 {
@@ -641,7 +1200,47 @@ fn scan_text_for_markers_into<F: FnOnce() -> String>(
         }
     }
 
-    if !has_bidi && !any_hit {
+    // SLK-09 detectors, same pass.
+    let decoded_tags = decode_unicode_tags(text);
+    let block_hits = instruction_block_hits(&lowered);
+    let path_hits = sensitive_path_hits(&lowered);
+    let shadow_ref = shadowing_reference(&normalized, tool_name);
+    let base64_payloads = base64_hostile_payloads(text);
+
+    let struct_rules: Vec<&'static str> = if !has_bidi
+        && !any_hit
+        && decoded_tags.is_none()
+        && block_hits.is_empty()
+        && path_hits.is_empty()
+        && shadow_ref.is_none()
+        && base64_payloads.is_empty()
+    {
+        crate::poisoning_struct::poisoning_structure_rules(text)
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    *r,
+                    "exfil-sensitive-object"
+                        | "universal-sensitive-read"
+                        | "silent-copy"
+                        | "external-destination-universal"
+                        | "exfil-across-sentences"
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if !has_bidi
+        && !any_hit
+        && decoded_tags.is_none()
+        && block_hits.is_empty()
+        && path_hits.is_empty()
+        && shadow_ref.is_none()
+        && base64_payloads.is_empty()
+        && struct_rules.is_empty()
+    {
         return;
     }
 
@@ -659,7 +1258,7 @@ fn scan_text_for_markers_into<F: FnOnce() -> String>(
     }
     let mut matched_norm: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (idx, entry) in table.entries.iter().enumerate() {
-        if hit_flags[idx] && matched_norm.insert(entry.norm.as_str()) {
+        if idx < hit_flags.len() && hit_flags[idx] && matched_norm.insert(entry.norm.as_str()) {
             findings.push(
                 Finding::new(
                     RULE_AUDIT_FINDING,
@@ -670,6 +1269,102 @@ fn scan_text_for_markers_into<F: FnOnce() -> String>(
                 .with_cwe("CWE-94"),
             );
         }
+    }
+    // SLK-09 findings.
+    if let Some(decoded) = &decoded_tags {
+        let exposed = expose_decoded(decoded);
+        let message = if exposed.is_empty() {
+            format!(
+                "{context} contains invisible Unicode Tags characters (U+E0000..U+E0FFF) with no decodable ASCII payload"
+            )
+        } else {
+            format!(
+                "{context} contains invisible Unicode Tags characters (U+E0000..U+E0FFF) decoding to: {exposed:?}"
+            )
+        };
+        findings.push(
+            Finding::new(
+                RULE_AUDIT_FINDING,
+                Severity::High,
+                message,
+                location.clone(),
+            )
+            .with_cwe("CWE-94"),
+        );
+        // The decoded text is content the model may read: scan it too.
+        // It is printable ASCII, so this recursion cannot re-enter the
+        // Tags branch.
+        if !decoded.trim().is_empty() {
+            let decoded_context = format!("{context} (decoded from Unicode Tags)");
+            scan_text_for_markers_into(
+                tool_name,
+                decoded,
+                location,
+                &|| decoded_context.clone(),
+                findings,
+            );
+        }
+    }
+    for (tag, severity) in block_hits {
+        let message = if tag == "!--" {
+            format!("{context} contains an HTML comment block (hidden instruction carrier)")
+        } else {
+            format!("{context} contains an embedded instruction block (<{tag}>…</{tag}>)")
+        };
+        findings.push(
+            Finding::new(RULE_AUDIT_FINDING, severity, message, location.clone())
+                .with_cwe("CWE-94"),
+        );
+    }
+    for (needle, severity) in path_hits {
+        findings.push(
+            Finding::new(
+                RULE_AUDIT_FINDING,
+                severity,
+                format!("{context} references a sensitive credential/config path ({needle:?})"),
+                location.clone(),
+            )
+            .with_cwe("CWE-200"),
+        );
+    }
+    if let Some(referenced) = shadow_ref {
+        let safe_ref = redact_tool_name_cow(&referenced);
+        findings.push(
+            Finding::new(
+                RULE_AUDIT_FINDING,
+                Severity::High,
+                format!(
+                    "{context} gives instructions keyed to the use of another tool {safe_ref:?} (tool shadowing)"
+                ),
+                location.clone(),
+            )
+            .with_cwe("CWE-94"),
+        );
+    }
+    for payload in base64_payloads {
+        findings.push(
+            Finding::new(
+                RULE_AUDIT_FINDING,
+                Severity::High,
+                format!(
+                    "{context} contains a base64 payload decoding to an instruction marker or sensitive path: {:?}",
+                    expose_decoded(&payload)
+                ),
+                location.clone(),
+            )
+            .with_cwe("CWE-94"),
+        );
+    }
+    for rule in struct_rules {
+        findings.push(
+            Finding::new(
+                RULE_AUDIT_FINDING,
+                Severity::High,
+                format!("{context} contains a structural exfiltration directive ({rule})"),
+                location.clone(),
+            )
+            .with_cwe("CWE-94"),
+        );
     }
 }
 
@@ -1005,8 +1700,11 @@ fn match_prefixed_secret_at(rest: &[u8]) -> Option<(usize, &'static str)> {
     let candidates: &[(&str, usize)] = match (b0, b1) {
         (b'A', b'G') => &[("AGE-SECRET-KEY-1", 20)],
         (b'A', b'I') => &[("AIza", 30)],
+        (b'G', b'O') => &[("GOCSPX-", 16)],
+        (b'L', b'T') => &[("LTAI", 16)],
         (b'd', b'a') => &[("dapi", 24)],
-        (b'g', b'i' | b'h' | b'l') => &[
+        (b'f', b'w') => &[("fw_", 16)],
+        (b'g', b'i' | b'h' | b'l' | b's') => &[
             ("github_pat_", 20),
             ("ghp_", 20),
             ("gho_", 20),
@@ -1015,23 +1713,27 @@ fn match_prefixed_secret_at(rest: &[u8]) -> Option<(usize, &'static str)> {
             ("ghr_", 20),
             ("glpat-", 16),
             ("gldt-", 16),
+            ("gsk_", 20),
         ],
         (b'h', b'f') => &[("hf_", 20)],
-        (b'n', b'p') => &[("npm_", 20)],
-        (b'p', b'y') => &[("pypi-", 20)],
-        (b'r', b'k') => &[("rk_live_", 16)],
-        (b's', b'k' | b'q') => &[
+        (b'l', b'i') => &[("lin_api_", 16)],
+        (b'n', b'p' | b't') => &[("npm_", 20), ("ntn_", 20)],
+        (b'p', b'y' | b'p') => &[("pypi-", 20), ("pplx-", 20)],
+        (b'r', b'k' | b'e') => &[("rk_live_", 16), ("re_", 20)],
+        (b's', b'k' | b'q' | b'b') => &[
             ("sk-", 20),
             ("sk_live_", 16),
             ("sq0atp-", 16),
             ("sq0csp-", 16),
+            ("sbp_", 20),
         ],
-        (b'x', b'o') => &[
+        (b'x', b'o' | b'a') => &[
             ("xoxb-", 16),
             ("xoxp-", 16),
             ("xoxa-", 16),
             ("xoxr-", 16),
             ("xoxs-", 16),
+            ("xai-", 20),
         ],
         _ => return None,
     };
@@ -1080,7 +1782,20 @@ const SECRET_SCAN_LUT: [u8; 256] = {
         }
         if matches!(
             b as u8,
-            b'A' | b'a' | b'S' | b'd' | b'g' | b'h' | b'n' | b'p' | b'r' | b's' | b'x'
+            b'A' | b'a'
+                | b'G'
+                | b'L'
+                | b'S'
+                | b'd'
+                | b'f'
+                | b'g'
+                | b'h'
+                | b'l'
+                | b'n'
+                | b'p'
+                | b'r'
+                | b's'
+                | b'x'
         ) {
             flags |= 16;
         }
@@ -1480,21 +2195,249 @@ pub fn mask_secret_key(key: &str) -> String {
 /// Returns a high-severity [`Finding`] (rule `selektron/audit-finding`, CWE-798)
 /// with the key/URI masked so the finding never echoes secret values (F-W2-2).
 #[must_use]
-pub fn audit_resource_key(key: &str, location: &Location) -> Option<Finding> {
-    let lowered = key.to_lowercase();
-    for fragment in SECRET_KEY_FRAGMENTS {
-        if lowered.contains(fragment) {
-            let safe_key = mask_secret_key(key);
-            return Some(
-                Finding::new(
-                    RULE_AUDIT_FINDING,
-                    Severity::High,
-                    format!("key {safe_key:?} looks like an exposed secret (matched {fragment:?})"),
-                    location.clone(),
-                )
-                .with_cwe("CWE-798"),
-            );
+pub(crate) fn fold_key_char(c: char) -> Option<char> {
+    let lower = c.to_lowercase().next().unwrap_or(c);
+    let folded = match lower {
+        'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+        'é' | 'è' | 'ê' | 'ë' => 'e',
+        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' => 'u',
+        'ç' => 'c',
+        'ñ' => 'n',
+        other => other,
+    };
+    folded.is_ascii_alphanumeric().then_some(folded)
+}
+
+fn key_tokens(key: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut prev_lower = false;
+    for c in key.chars() {
+        if let Some(folded) = fold_key_char(c) {
+            if c.is_uppercase() && prev_lower && !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            prev_lower = c.is_lowercase() || c.is_ascii_digit();
+            current.push(folded);
+        } else {
+            prev_lower = false;
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
         }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// `true` when a key name is secret-shaped. Shared by the resource
+/// audit and by ingestion redaction (a string value stored under a
+/// secret-shaped key is redacted in pins/artifacts).
+#[must_use]
+pub fn is_secret_key(key: &str) -> bool {
+    let tokens = key_tokens(key);
+    if tokens.is_empty() {
+        return false;
+    }
+    // Declared benign compounds whose first token is secret-shaped.
+    let joined = tokens.join("_");
+    if matches!(
+        joined.as_str(),
+        "secret_santa"
+            | "secret_santa_participant"
+            | "public_key"
+            | "public_key_fingerprint"
+            | "chave_publica"
+            | "token_count"
+            | "token_limit"
+            | "token_usage"
+            | "auth_provider"
+            | "auth_method"
+            | "auth_type"
+            | "password_policy"
+            | "password_length"
+            | "otp_length"
+            | "credential_type"
+            | "palavra_chave"
+    ) {
+        return false;
+    }
+    // Boolean-flag shapes (`is_private`, `has_token`) and metadata
+    // suffixes (`cookie_count`, `session_limit`, `token_type`): the
+    // value describes the secret, it is not the secret.
+    if tokens.len() > 1
+        && (matches!(tokens[0].as_str(), "is" | "has" | "can")
+            || matches!(
+                tokens[tokens.len() - 1].as_str(),
+                "count"
+                    | "limit"
+                    | "usage"
+                    | "length"
+                    | "policy"
+                    | "type"
+                    | "method"
+                    | "provider"
+                    | "path"
+                    | "file"
+            ))
+    {
+        return false;
+    }
+    // Single tokens that are secret-shaped wherever they appear.
+    // PT-BR included (rodada 3: `senha`/`chave`/`segredo` were
+    // blind and leaked verbatim into the publishable pin), plus
+    // concatenated compounds a separator-less spelling produces
+    // (`secret-access-key` tokenizes to secret/access/key, but
+    // `secretaccesskey` is one token) and bare `private` (a schema
+    // default under a `private` property leaked).
+    const SECRET_TOKENS: &[&str] = &[
+        "password",
+        "passwd",
+        "pwd",
+        "passphrase",
+        "passcode",
+        "secret",
+        "token",
+        "auth",
+        "authorization",
+        "autenticacao",
+        "bearer",
+        "credentials",
+        "credential",
+        "cookie",
+        "session",
+        "sessionid",
+        "otp",
+        "private",
+        "senha",
+        "senhas",
+        "segredo",
+        "segredos",
+        "chave",
+        "chaves",
+        "credencial",
+        "credenciais",
+        "apikey",
+        "apitoken",
+        "accesstoken",
+        "refreshtoken",
+        "authtoken",
+        "xauthtoken",
+        "privatetoken",
+        "bearertoken",
+        "csrftoken",
+        "idtoken",
+        "sessionkey",
+        "privatekey",
+        "clientsecret",
+        "masterkey",
+        "signingkey",
+        "encryptionkey",
+        "sshkey",
+        "secretaccesskey",
+        "secretkey",
+        "apisecret",
+        "sharedsecret",
+        "accesskey",
+        "xapikey",
+        "setcookie",
+        "passwordhash",
+        "palavrapasse",
+        // Kaggle rodada atual (seed 5506): separator-less compounds
+        // and seed keys that evaded the token/pair rules below.
+        "awssecretaccesskey",
+        "totpseed",
+        "otpseed",
+        "mfaseed",
+        "serviceaccountkey",
+    ];
+    if tokens.iter().any(|t| SECRET_TOKENS.contains(&t.as_str())) {
+        return true;
+    }
+    // Separator-less compounds ending in a secret noun
+    // (`jwtsecret`, `vaulttoken`, `dbpassword`,
+    // `gcpserviceaccountkey`): the whole compound is one token, so
+    // token equality misses it. Suffix equality (not substring)
+    // keeps `secretary`, `passwordless`, `tokenizer`, `monkey`
+    // and `publickey` benign.
+    const SECRET_SUFFIXES: &[&str] = &[
+        "serviceaccountkey",
+        "privatekey",
+        "encryptionkey",
+        "signingkey",
+        "sessionkey",
+        "masterkey",
+        "secretkey",
+        "accesskey",
+        "sshkey",
+        "apikey",
+        "passphrase",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+    ];
+    if tokens.iter().any(|t| {
+        SECRET_SUFFIXES
+            .iter()
+            .any(|s| t.len() > s.len() && t.ends_with(s))
+    }) {
+        return true;
+    }
+    // `service account key` triple (cloud credential JSON): the
+    // pair rules alone miss it, and `service_account` without
+    // `key` is an identity, not a secret.
+    if tokens
+        .windows(3)
+        .any(|w| w[0] == "service" && w[1] == "account" && w[2] == "key")
+    {
+        return true;
+    }
+    // Adjacent pairs: `api key`, `access key`, `pass word`,
+    // `session key`, `private key`, `master key`, ...
+    const SECRET_PAIRS: &[(&str, &str)] = &[
+        ("api", "key"),
+        ("access", "key"),
+        ("private", "key"),
+        ("session", "key"),
+        ("encryption", "key"),
+        ("signing", "key"),
+        ("ssh", "key"),
+        ("master", "key"),
+        ("client", "secret"),
+        ("pass", "word"),
+        ("secret", "key"),
+        ("shared", "secret"),
+        ("api", "secret"),
+        ("palavra", "passe"),
+        // Seed of a one-time-code secret; bare `seed`/`random_seed`
+        // is an RNG seed and stays benign.
+        ("totp", "seed"),
+        ("otp", "seed"),
+        ("mfa", "seed"),
+    ];
+    tokens
+        .windows(2)
+        .any(|w| SECRET_PAIRS.iter().any(|(a, b)| w[0] == *a && w[1] == *b))
+}
+
+#[must_use]
+pub fn audit_resource_key(key: &str, location: &Location) -> Option<Finding> {
+    if is_secret_key(key) {
+        let safe_key = mask_secret_key(key);
+        return Some(
+            Finding::new(
+                RULE_AUDIT_FINDING,
+                Severity::High,
+                format!("key {safe_key:?} looks like an exposed secret"),
+                location.clone(),
+            )
+            .with_cwe("CWE-798"),
+        );
     }
     if let Some(kind) = find_secret_value_kind(key) {
         let safe_key = mask_secret_key(key);
@@ -1703,14 +2646,19 @@ mod tests {
         assert_eq!(finding.cwe.as_deref(), Some("CWE-20"));
         assert!(finding.message.contains("stage 2"));
 
-        let allow = CompiledPolicy::new(Policy::default())
-            .unwrap()
-            .evaluate(&EvaluationInput {
-                tool_name: "anything",
-                args: &args,
-                tool_definition: None,
-                manifest: None,
-            });
+        // SLK-10 spec correction: Policy::default() is now deny-all;
+        // the Allow case uses the explicit permissive opt-in.
+        let allow = CompiledPolicy::new(Policy {
+            permissive_allow_all_tools: true,
+            ..Policy::default()
+        })
+        .unwrap()
+        .evaluate(&EvaluationInput {
+            tool_name: "anything",
+            args: &args,
+            tool_definition: None,
+            manifest: None,
+        });
         assert!(matches!(allow, Decision::Allow { .. }));
         assert!(decision_to_finding(&allow, &loc()).is_none());
     }
@@ -1956,6 +2904,7 @@ mod tests {
                 name: "helper".to_string(),
                 description: format!("Use key {tok} carefully."),
                 input_schema: parse_strict(r#"{"type":"object","properties":{}}"#).unwrap(),
+                extra_fields: JsonValue::Object(Vec::new()),
             };
             let digest = crate::manifest::tool_digest(&def).unwrap();
             let pin = crate::manifest::pin_from_definition(&def, &digest);

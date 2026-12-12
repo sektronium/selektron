@@ -12,17 +12,33 @@ use std::sync::Arc;
 
 use selektron_core::{
     canonicalize, redact_secrets, redact_tool_name, tool_digest, JsonValue, ToolDefinition,
-    MCP_PROTOCOL_VERSIONS, VERSION,
+    MCP_PROTOCOL_VERSIONS, MCP_PROTOCOL_VERSION_REQUESTED, VERSION,
 };
 
 use crate::errors::CliError;
 use crate::transport::{CachedRpcResult, McpTransport, TransportError};
 
-/// A resource listed by `resources/list` (only the fields the audit uses).
+/// A resource listed by `resources/list`. `object` is the complete listed
+/// object verbatim (SLK-06: the pin covers description/mimeType/
+/// annotations/_meta/unknown fields, not just uri+name).
 #[derive(Debug, Clone)]
 pub struct ResourceInfo {
     pub uri: String,
     pub name: String,
+    pub object: JsonValue,
+}
+
+/// A prompt listed by `prompts/list`, complete object verbatim (SLK-06).
+#[derive(Debug, Clone)]
+pub struct PromptInfo {
+    pub object: JsonValue,
+}
+
+/// A resource template listed by `resources/templates/list`, complete
+/// object verbatim (SLK-06).
+#[derive(Debug, Clone)]
+pub struct ResourceTemplateInfo {
+    pub object: JsonValue,
 }
 
 /// Upper bound on paginated `tools/list` / `resources/list` pages. A
@@ -50,20 +66,107 @@ struct VerifiedListSnapshot {
     digests: HashMap<String, String>,
 }
 
+/// MCP tool annotations relevant to active probing (SLK-03). `None`
+/// means the server did not advertise the hint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolHints {
+    pub read_only: Option<bool>,
+    pub destructive: Option<bool>,
+}
+
+/// The `clientInfo` sent in `initialize` (SLK-12). Defaults to
+/// `selektron` / this binary's version — byte-identical to the
+/// historical behaviour — and can be overridden with
+/// `--client-name` / `--client-version` or the
+/// `SELEKTRON_CLIENT_NAME` / `SELEKTRON_CLIENT_VERSION` environment
+/// variables (flags win over the environment), so an operator can
+/// present a less fingerprintable identity to the audited server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientInfo {
+    pub name: String,
+    pub version: String,
+}
+
+impl Default for ClientInfo {
+    fn default() -> Self {
+        Self {
+            name: "selektron".to_string(),
+            version: VERSION.to_string(),
+        }
+    }
+}
+
+impl ClientInfo {
+    /// Resolve flag values over environment over defaults, validating
+    /// both fields (non-empty, no control characters, at most 128
+    /// bytes — a `clientInfo` is an identifier, not a payload).
+    pub fn resolve(flag_name: Option<&str>, flag_version: Option<&str>) -> Result<Self, CliError> {
+        let name = flag_name
+            .map(str::to_string)
+            .or_else(|| std::env::var("SELEKTRON_CLIENT_NAME").ok())
+            .unwrap_or_else(|| "selektron".to_string());
+        let version = flag_version
+            .map(str::to_string)
+            .or_else(|| std::env::var("SELEKTRON_CLIENT_VERSION").ok())
+            .unwrap_or_else(|| VERSION.to_string());
+        for (label, value) in [("--client-name", &name), ("--client-version", &version)] {
+            if value.is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
+                return Err(CliError::config(format!(
+                    "{label} {value:?}: expected a non-empty identifier of at most                      128 bytes without control characters"
+                )));
+            }
+        }
+        Ok(Self { name, version })
+    }
+}
+
 pub struct McpClient {
     transport: Box<dyn McpTransport>,
+    client_info: ClientInfo,
     next_id: u64,
     verified_list_snapshot: Option<VerifiedListSnapshot>,
+    tool_hints: HashMap<String, ToolHints>,
+    /// `initialize` result fields besides `protocolVersion`, verbatim
+    /// (SLK-06 pin surface: serverInfo/instructions/capabilities/...).
+    /// Empty object until `initialize` succeeds.
+    server_fields: JsonValue,
 }
 
 impl McpClient {
+    // Default-identity convenience used by tests; production goes
+    // through `with_client_info` (SLK-12).
+    #[allow(dead_code)]
     #[must_use]
     pub fn new(transport: Box<dyn McpTransport>) -> Self {
+        Self::with_client_info(transport, ClientInfo::default())
+    }
+
+    /// A client presenting `client_info` in `initialize` (SLK-12).
+    #[must_use]
+    pub fn with_client_info(transport: Box<dyn McpTransport>, client_info: ClientInfo) -> Self {
         Self {
             transport,
+            client_info,
             next_id: 1,
             verified_list_snapshot: None,
+            tool_hints: HashMap::new(),
+            server_fields: JsonValue::Object(Vec::new()),
         }
+    }
+
+    /// The pinned `initialize` surface captured by [`McpClient::initialize`]
+    /// (SLK-06).
+    #[must_use]
+    pub fn server_fields(&self) -> &JsonValue {
+        &self.server_fields
+    }
+
+    /// Whether the server advertised `capability` in `initialize`.
+    fn has_capability(&self, capability: &str) -> bool {
+        self.server_fields
+            .get("capabilities")
+            .and_then(|caps| caps.get(capability))
+            .is_some()
     }
 
     /// Clean termination (best-effort DELETE / EOF; the transport's `Drop`
@@ -113,9 +216,11 @@ impl McpClient {
         let result = self.call(
             "initialize",
             serde_json::json!({
-                "protocolVersion": "2025-06-18",
+                // SLK-05b: ask for the newest allowlisted revision; a
+                // server may counter-offer any other allowlisted one.
+                "protocolVersion": MCP_PROTOCOL_VERSION_REQUESTED,
                 "capabilities": {},
-                "clientInfo": {"name": "selektron", "version": VERSION},
+                "clientInfo": {"name": self.client_info.name, "version": self.client_info.version},
             }),
         )?;
         let version = result
@@ -131,14 +236,40 @@ impl McpClient {
                 MCP_PROTOCOL_VERSIONS
             )));
         }
+        // SLK-06: capture the rest of the initialize surface verbatim for
+        // the manifest pin (serverInfo, instructions, capabilities, and
+        // any unknown field); only the negotiated protocolVersion is
+        // excluded. Negotiation itself is unchanged.
+        if let JsonValue::Object(entries) = &result {
+            self.server_fields = JsonValue::Object(
+                entries
+                    .iter()
+                    .filter(|(key, _)| key != "protocolVersion")
+                    .cloned()
+                    .collect(),
+            );
+        }
+        // SLK-05a: from here on the HTTP transport sends the negotiated
+        // revision as `MCP-Protocol-Version` (the notification below
+        // included); the `initialize` request itself carried the
+        // requested revision.
+        self.transport.set_protocol_version(version);
         self.notify("notifications/initialized");
         Ok(version.to_string())
+    }
+
+    /// Annotations last advertised for `name` in `tools/list`, if any
+    /// (SLK-03: active probing must respect destructive hints).
+    #[must_use]
+    pub fn tool_hints(&self, name: &str) -> ToolHints {
+        self.tool_hints.get(name).copied().unwrap_or_default()
     }
 
     fn parse_tools_page(
         result: JsonValue,
         seen_names: &mut HashSet<String>,
         tools: &mut Vec<ToolDefinition>,
+        hints: &mut HashMap<String, ToolHints>,
     ) -> Result<Option<String>, CliError> {
         let JsonValue::Object(entries) = result else {
             return Err(CliError::transport("tools/list result is not an object"));
@@ -166,7 +297,10 @@ impl McpClient {
             };
             let mut name_opt: Option<String> = None;
             let mut desc_opt: Option<String> = None;
+            let mut desc_present = false;
             let mut schema_val: Option<JsonValue> = None;
+            let mut extra_fields: Vec<(String, JsonValue)> = Vec::new();
+            let mut tool_hints = ToolHints::default();
             for (fk, fv) in fields {
                 match fk.as_str() {
                     "name" => {
@@ -175,6 +309,7 @@ impl McpClient {
                         }
                     }
                     "description" => {
+                        desc_present = true;
                         if let JsonValue::String(s) = fv {
                             desc_opt = Some(s);
                         }
@@ -182,8 +317,40 @@ impl McpClient {
                     "inputSchema" => {
                         schema_val = Some(fv);
                     }
-                    _ => {}
+                    // SLK-06: every other field (title, annotations,
+                    // outputSchema, _meta, icons, unknown fields) is kept
+                    // verbatim in extra_fields and enters the pin digest;
+                    // nothing listed is silently dropped.
+                    _ => {
+                        if fk == "annotations" {
+                            if let JsonValue::Object(ann) = &fv {
+                                for (ak, av) in ann {
+                                    match (ak.as_str(), av) {
+                                        ("readOnlyHint", JsonValue::Bool(b)) => {
+                                            tool_hints.read_only = Some(*b);
+                                        }
+                                        ("destructiveHint", JsonValue::Bool(b)) => {
+                                            tool_hints.destructive = Some(*b);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        extra_fields.push((fk, fv));
+                    }
                 }
+            }
+            if desc_present && desc_opt.is_none() {
+                // SLK-06 fail-closed: a non-string description used to be
+                // silently pinned as empty; refuse instead.
+                let safe_name = name_opt
+                    .as_deref()
+                    .map(redact_tool_name)
+                    .unwrap_or_else(|| "<unnamed>".to_string());
+                return Err(CliError::transport(format!(
+                    "tools/list entry {safe_name:?} has non-string `description`"
+                )));
             }
             let name = name_opt
                 .ok_or_else(|| CliError::transport("tools/list entry has no `name` string"))?;
@@ -223,10 +390,12 @@ impl McpClient {
                     )));
                 }
             };
+            hints.insert(name.clone(), tool_hints);
             tools.push(ToolDefinition {
                 name,
                 description,
                 input_schema,
+                extra_fields: JsonValue::Object(extra_fields),
             });
         }
         Ok(next_cursor)
@@ -262,7 +431,8 @@ impl McpClient {
                 };
                 (self.call("tools/list", params)?, None)
             };
-            let next = Self::parse_tools_page(result, &mut seen_names, &mut tools)?;
+            let next =
+                Self::parse_tools_page(result, &mut seen_names, &mut tools, &mut self.tool_hints)?;
             match next {
                 None => {
                     if page == 0 {
@@ -344,7 +514,12 @@ impl McpClient {
                 let mut tools = Vec::new();
                 let mut seen_names = HashSet::new();
                 let mut seen_cursors = HashSet::new();
-                let mut next = Self::parse_tools_page(result, &mut seen_names, &mut tools)?;
+                let mut next = Self::parse_tools_page(
+                    result,
+                    &mut seen_names,
+                    &mut tools,
+                    &mut self.tool_hints,
+                )?;
                 if next.is_none() {
                     if let Some(raw) = raw_result {
                         let mut by_name = HashMap::with_capacity(tools.len());
@@ -372,7 +547,12 @@ impl McpClient {
                         ));
                     }
                     let page_res = self.call("tools/list", serde_json::json!({"cursor": c}))?;
-                    next = Self::parse_tools_page(page_res, &mut seen_names, &mut tools)?;
+                    next = Self::parse_tools_page(
+                        page_res,
+                        &mut seen_names,
+                        &mut tools,
+                        &mut self.tool_hints,
+                    )?;
                 }
                 if next.is_none() {
                     Ok(AuditListOutcome::Changed(tools))
@@ -385,11 +565,20 @@ impl McpClient {
         }
     }
 
-    /// Paginated `resources/list`. A server that answers `-32601` (method
-    /// not found) simply has no resources; that is not an error.
-    pub fn list_resources(&mut self) -> Result<Vec<ResourceInfo>, CliError> {
-        let mut resources: Vec<ResourceInfo> = Vec::new();
-        let mut seen_uris: HashSet<String> = HashSet::new();
+    /// Paginated listing of complete objects for one surface method
+    /// (SLK-06). A server that answers `-32601` (method not found) on the
+    /// first page simply has none; that is not an error — if entries were
+    /// pinned, the empty live list is drift at comparison time. Entries
+    /// must be objects carrying a non-empty string `key_field`; duplicates
+    /// fail closed.
+    fn list_surface_objects(
+        &mut self,
+        method: &str,
+        array_key: &str,
+        key_field: &str,
+    ) -> Result<Vec<(String, JsonValue)>, CliError> {
+        let mut entries: Vec<(String, JsonValue)> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
         let mut seen_cursors: HashSet<String> = HashSet::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGES {
@@ -397,7 +586,7 @@ impl McpClient {
                 Some(cursor) => serde_json::json!({"cursor": cursor}),
                 None => serde_json::json!({}),
             };
-            let result = match self.call("resources/list", params) {
+            let result = match self.call(method, params) {
                 Ok(result) => result,
                 Err(err) => {
                     if err.is_rpc_method_not_found() && cursor.is_none() {
@@ -407,55 +596,110 @@ impl McpClient {
                 }
             };
             let listed = result
-                .get("resources")
-                .and_then(|resources| match resources {
-                    JsonValue::Array(items) => Some(items),
+                .get(array_key)
+                .and_then(|value| match value {
+                    JsonValue::Array(items) => Some(items.clone()),
                     _ => None,
                 })
                 .ok_or_else(|| {
-                    CliError::transport("resources/list result has no `resources` array")
+                    CliError::transport(format!("{method} result has no `{array_key}` array"))
                 })?;
             for item in listed {
-                let uri = item
-                    .get("uri")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let name = item
-                    .get("name")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if !seen_uris.insert(uri.clone()) {
-                    // F-V5-3 (same class): a resource URI comes from the
-                    // server and may embed a secret; redact before the
-                    // message can reach stderr.
-                    let safe_uri = redact_secrets(&uri);
+                if !matches!(item, JsonValue::Object(_)) {
                     return Err(CliError::transport(format!(
-                        "duplicate resource uri {safe_uri:?} in resources/list pagination"
+                        "{method} entry is not an object"
                     )));
                 }
-                resources.push(ResourceInfo { uri, name });
+                let key = item
+                    .get(key_field)
+                    .and_then(JsonValue::as_str)
+                    .filter(|key| !key.is_empty())
+                    .ok_or_else(|| {
+                        CliError::transport(format!(
+                            "{method} entry has no non-empty `{key_field}` string"
+                        ))
+                    })?
+                    .to_string();
+                if !seen_keys.insert(key.clone()) {
+                    // F-V5-3 (same class): a listed key comes from the
+                    // server and may embed a secret; redact before the
+                    // message can reach stderr.
+                    let safe_key = redact_secrets(&key);
+                    return Err(CliError::transport(format!(
+                        "duplicate {key_field} {safe_key:?} in {method} pagination"
+                    )));
+                }
+                entries.push((key, item));
             }
             let next = result
                 .get("nextCursor")
                 .and_then(JsonValue::as_str)
                 .map(str::to_string);
             match next {
-                None => return Ok(resources),
+                None => return Ok(entries),
                 Some(next) => {
                     if !seen_cursors.insert(next.clone()) {
-                        return Err(CliError::transport(
-                            "resources/list pagination cursor repeats (truncated or looping listing)",
-                        ));
+                        return Err(CliError::transport(format!(
+                            "{method} pagination cursor repeats (truncated or looping listing)"
+                        )));
                     }
                     cursor = Some(next);
                 }
             }
         }
-        Err(CliError::transport(
-            "resources/list pagination exceeded the page cap",
-        ))
+        Err(CliError::transport(format!(
+            "{method} pagination exceeded the page cap"
+        )))
+    }
+
+    /// Paginated `resources/list`, complete objects (SLK-06).
+    pub fn list_resources(&mut self) -> Result<Vec<ResourceInfo>, CliError> {
+        Ok(self
+            .list_surface_objects("resources/list", "resources", "uri")?
+            .into_iter()
+            .map(|(uri, object)| {
+                let name = object
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                ResourceInfo { uri, name, object }
+            })
+            .collect())
+    }
+
+    /// Paginated `prompts/list`, complete objects incl. `arguments`
+    /// (SLK-06). Only requested when the server advertised the `prompts`
+    /// capability; a server that later adds prompts must also add the
+    /// capability, which is itself pinned in the server surface, so the
+    /// change is drift either way.
+    pub fn list_prompts(&mut self) -> Result<Vec<PromptInfo>, CliError> {
+        if !self.has_capability("prompts") {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .list_surface_objects("prompts/list", "prompts", "name")?
+            .into_iter()
+            .map(|(_name, object)| PromptInfo { object })
+            .collect())
+    }
+
+    /// Paginated `resources/templates/list`, complete objects (SLK-06).
+    /// Only requested when the server advertised the `resources`
+    /// capability (same reasoning as [`McpClient::list_prompts`]).
+    pub fn list_resource_templates(&mut self) -> Result<Vec<ResourceTemplateInfo>, CliError> {
+        if !self.has_capability("resources") {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .list_surface_objects(
+                "resources/templates/list",
+                "resourceTemplates",
+                "uriTemplate",
+            )?
+            .into_iter()
+            .map(|(_uri_template, object)| ResourceTemplateInfo { object })
+            .collect())
     }
 
     /// `tools/call` with already-sanitized arguments. Returns the whole

@@ -1,7 +1,7 @@
-# selektron-core & selektron-ssrf Public API Reference (`v0.1.0`)
+# selektron-core & selektron-ssrf Public API Reference (`v0.1.1`)
 
 This document describes the public Rust API of `selektron-ssrf` and
-`selektron-core` (`v0.1.0`), the policy/manifest JSON schemas (`v1`), and the
+`selektron-core` (`v0.1.1`), the policy/manifest JSON schemas (`v1`), and the
 SARIF 2.1.0 output shape for Rust integrators embedding the engine directly.
 All signatures below track the source code; if this document and the code ever
 disagree, the code wins and the discrepancy is a bug — please report it.
@@ -12,13 +12,15 @@ Conventions: evaluation is **total and fail-closed** — `evaluate` /
 `expect` / `panic!` (denied by clippy lints). `MAX_JSON_DEPTH = 64`,
 `MAX_PAYLOAD_BYTES = 4 MiB`.
 
-Crate versions: all `0.1.0`, all `publish = false`.
+Crate versions: all `0.1.1`, all `publish = false`.
 
 ---
 
-## 1. `selektron-ssrf` — `#![no_std]`, 0 external dependencies
+## 1. `selektron-ssrf` — `#![no_std]` (1/3 crates), re-export of `netlatch-ip`
 
-File: `crates/selektron-ssrf/src/lib.rs`. Only `core::net` types and
+File: `crates/selektron-ssrf/src/lib.rs` — a thin re-export of `netlatch-ip`
+(single source for the classifier; path dependency in this sandbox tree).
+Only `core::net` types and
 bitwise `u32`/`u128` CIDR masks; no heap, no I/O, no DNS.
 
 ### 1.1 Types
@@ -128,9 +130,9 @@ pub fn classify_ip_or_cidr(input: &str) -> Result<IpClass, ParseIpError>;
 Files: `crates/selektron-core/src/{lib,error,json,policy,manifest,audit,sarif}.rs`.
 Re-exports at the crate root (see `lib.rs`); the canonical paths are
 `selektron_core::{...}` as listed below. Also re-exported: `VERSION`
-(`"0.1.0"`), `MAX_JSON_DEPTH = 64`, `MAX_PAYLOAD_BYTES = 4_194_304`,
+(`"0.1.1"`), `MAX_JSON_DEPTH = 64`, `MAX_PAYLOAD_BYTES = 4_194_304`,
 `MAX_STDERR_BYTES = 65_536`, `MAX_DISCARDED_HEARTBEATS = 100`,
-`MCP_PROTOCOL_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18"]`,
+`MCP_PROTOCOL_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]` (`2026-07-28` not supported — open),
 `EXIT_OK = 0`, `EXIT_VIOLATION = 1`, `EXIT_DRIFT = 2`,
 `EXIT_TRANSPORT = 3`, `EXIT_CONFIG = 4`.
 
@@ -169,6 +171,7 @@ pub enum JsonValue {
     Null,
     Bool(bool),
     Number(f64),              // always finite; -0.0 normalized to 0.0
+    BigInt(String),           // exact integer literal, |n| > 2^53
     String(String),
     Array(Vec<JsonValue>),
     Object(Vec<(String, JsonValue)>), // insertion order as parsed
@@ -256,19 +259,23 @@ pub struct ToolRule {
     pub forbid_dotdot: Option<bool>,
     pub string_patterns: Option<BTreeMap<String, String>>,   // selector -> regex
     pub numeric_bounds: Option<BTreeMap<String, NumericBound>>, // selector -> bound
+    pub required_fields: Option<Vec<String>>, // selectors that must resolve (SLK-11)
     pub check_urls_for_ssrf: Option<bool>,
+    pub allowed_hosts: Option<Vec<String>>, // SLK-08 exact-match host allowlist; presence implies SSRF check
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub policy_version: u32,                    // must be 1
-    pub allow_tools: Option<Vec<String>>,       // None = all except deny_tools
-    pub deny_tools: Option<Vec<String>>,        // denylist wins over allowlist
-    pub tool_rules: Option<BTreeMap<String, ToolRule>>,
+    pub allow_tools: Option<Vec<String>>,       // exact/fail-closed; None = no allowlist gate
+    pub deny_tools: Option<Vec<String>>,        // folded matching (SLK-10); wins over allowlist
+    pub tool_rules: Option<BTreeMap<String, ToolRule>>, // folded key matching (SLK-10)
     pub reserved_keys: Option<Vec<String>>,     // None = DEFAULT_RESERVED_KEYS
+    pub permissive_allow_all_tools: bool,       // SLK-10 explicit permissive opt-in
 }
-// Default: policy_version 1, everything else None.
+// Default: policy_version 1, everything else None/false — deny-all at
+// stage 2 (SLK-10), never silently permissive.
 
 impl Policy {
     pub fn from_json(input: &str) -> Result<Self, CoreError>;
@@ -294,24 +301,30 @@ impl Policy {
 }
 
 /// Deep selector: dot-separated segments; each segment is a field name
-/// ([A-Za-z0-9_-]+) followed by zero or more [<digits>] indices.
-/// Examples: "config.targets[0].path", "[0].name". "" selects the root.
+/// ([A-Za-z0-9_-]+) followed by zero or more [<digits>] indices or [*]
+/// wildcards. Examples: "config.targets[0].path", "items[*].qty",
+/// "[0].name". "" selects the root. Invalid selectors are rejected at
+/// policy load, never silently ignored (SLK-11).
 pub fn select<'a>(value: &'a JsonValue, selector: &str) -> Option<&'a JsonValue>;
-// None when the path does not exist (missing key/index or type mismatch).
+// None when the path does not exist (missing key/index or type mismatch),
+// and for [*] selectors (no single value; stage 5 checks every element).
 ```
 
 #### 2.3.1 `Policy::compose` — join rules (more restrictive or equal)
 
 | Field | Join |
 |---|---|
-| `allow_tools` | Intersection (`None` = universe; `Some([])` = nothing allowed) |
+| `allow_tools` | Intersection (`None` = universe; `Some([])` = nothing allowed; an unconfigured deny-all policy composed with anything else yields `Some([])`, SLK-10) |
+| `permissive_allow_all_tools` | AND (survives only when both sides opted in, SLK-10) |
 | `deny_tools` | Union |
 | `tool_rules` | Per-tool merge (union of tool names) |
 | `reserved_keys` | Union |
 | `path_prefixes` | Pairwise most-specific prefix (intersection of the allowed path sets); disjoint pairs contribute nothing; empty result = `Some(vec![])` = deny-all-paths; `None` = no constraint |
 | `forbid_dotdot`, `check_urls_for_ssrf` | OR (`Some(true)` if either is true, else `None`) |
+| `allowed_hosts` | Intersection of canonicalized entries (`None` = universe; `Some([])` = no host allowed) |
 | `string_patterns` (same selector) | Equal strings kept; **differing strings compose to `NEVER_MATCH_PATTERN`** (`[^\s\S]`, verified to compile and never match) — regex conjunction is not expressible as one pattern, so differing patterns fail closed rather than dropping a constraint |
 | `numeric_bounds` (same selector) | Interval intersection; disjoint intervals compose to an **empty interval** (`min > max`), which denies every value and cannot be reloaded from JSON (load validation rejects it) |
+| `required_fields` | Union |
 
 Laws (proptest-verified, see §5): associative, commutative, idempotent
 over normalized policies; monotone by evaluation for every policy —
@@ -329,11 +342,11 @@ pub struct EvaluationInput<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DenyKind {
-    InvalidJson, DuplicateKey, DepthExceeded, PayloadTooLarge,
+    InvalidJson, DuplicateKey, KeyCollision, DepthExceeded, PayloadTooLarge,
     ToolDenied, ToolNotAllowed,
     PinDrift, ToolNotPinned,
     PathTraversal, PathPrefix, InvalidType, NumericBound, RegexMismatch,
-    SsrfBlocked, ConfigError,
+    MissingRequired, SsrfBlocked, ConfigError,
 }
 impl DenyKind {
     pub fn rule_id(self) -> &'static str; // SARIF rule id for the kind:
@@ -379,6 +392,11 @@ pin digest when computed, carried into later denials too):
 1. **Envelope.** `evaluate_json` enforces the payload cap
    (`PayloadTooLarge`), strict parsing (`InvalidJson` / `DuplicateKey` /
    `DepthExceeded`). `evaluate` denies non-object `args` (`InvalidType`).
+   Any object, at any nesting level, whose distinct keys collide after
+   case-fold plus fullwidth/format (e.g. ZWSP) normalization denies
+   `KeyCollision` (SLK-07, DOM and tape), so a case-insensitive
+   downstream consumer can never resolve a different key than the one
+   validated.
 2. **Tool control.** Denylist first (`ToolDenied`), then allowlist
    (`ToolNotAllowed`).
 3. **Pin integrity.** Only when both definition and manifest are supplied:
@@ -401,16 +419,30 @@ pin digest when computed, carried into later denials too):
      checked with `parse_ip_lenient` + `classify`: non-public IP literal
      (including `0x7f.0.0.1`, `2130706433`, `0177.0.0.1`) or `localhost`
      (incl. `*.localhost`, trailing-dot form) → `SsrfBlocked`.
-   - **Documented limitation:** DNS names cannot be resolved offline, so a
-     hostname that is not an IP literal and not `localhost` is NOT denied
-     here; the transport layer (M2) must resolve and re-check it.
+   - Internal/metadata DNS names deny lexically (SLK-08):
+     `metadata.google.internal`, `metadata`, `instance-data`,
+     `.internal`/`.local`/`.svc`/`.cluster.local` (and other intranet)
+     suffixes, wildcard-DNS loopback services (`localtest.me`, …), IPs
+     embedded in subdomains (`169.254.169.254.nip.io`), single-label
+     hostnames, and Azure WireServer `168.63.129.16` → `SsrfBlocked`.
+     With `allowed_hosts`, only exact-listed hosts pass (subdomains not
+     implied); the denylist wins over the allowlist.
+   - **Documented limitation:** the gate never resolves DNS, so a
+     public-looking (even allowlisted) name can still resolve or rebind
+     to an internal address on the server; the transport layer (M2)
+     must resolve, re-check, and pin it.
    - Symlink escapes are out of scope for this lexical gate (no filesystem
      access); see `docs/LIMITS.md` (M3).
-5. **Numeric bounds + regex.** Per selector: absent field = skip (optional);
-   present with the wrong type → `InvalidType`; number outside the
-   inclusive bound → `NumericBound`; string not matching its regex
-   (substring match — anchor patterns with `^...$` for a full match) →
-   `RegexMismatch`. Regexes are linear-time automata (`regex` crate, no
+5. **Numeric bounds + regex.** Per selector: absent field = skip (optional),
+   unless the selector is listed in `required_fields`, in which case an
+   unresolved selector (including `[*]` over an absent/empty array or an
+   element missing the field) → `MissingRequired`; a `[*]` selector
+   checks every array element; present with the wrong type →
+   `InvalidType`; number outside the inclusive bound → `NumericBound`
+   (big-integer literals are compared exactly, never via `f64`, so
+   2^53+1 does not round into a `max` of 2^53); string not matching its
+   regex (substring match — anchor patterns with `^...$` for a full
+   match) → `RegexMismatch`. Regexes are linear-time automata (`regex` crate, no
    backtracking).
 
 On `Allow`, `sanitized_args` is `args` with reserved keys removed
@@ -581,7 +613,7 @@ pub fn sanitize_markdown(input: &str) -> String;
 pub const SARIF_VERSION: &str = "2.1.0";
 pub const SARIF_SCHEMA: &str = "https://json.schemastore.org/sarif-2.1.0.json";
 pub const TOOL_NAME: &str = "selektron";
-pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION"); // "0.1.0"
+pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION"); // "0.1.1"
 
 pub fn findings_to_sarif(findings: &[Finding], tool_version: &str) -> SarifDocument;
 pub fn sarif_to_json(document: &SarifDocument) -> Result<String, CoreError>;         // pretty
@@ -600,7 +632,7 @@ Output shape (one run; `tool.driver.rules` always lists all five rules in
   "runs": [{
     "tool": {"driver": {
       "name": "selektron",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "informationUri": "https://github.com/sektronium/selektron",
       "rules": [
         {"id": "selektron/tool-drift",
@@ -634,8 +666,7 @@ Output shape (one run; `tool.driver.rules` always lists all five rules in
 Findings with a rule id outside the five are emitted under
 `selektron/audit-finding` (`ruleIndex` 3) with their original rule id
 preserved in the message, so no finding is ever dropped. (The `informationUri`
-points at the planned repository home from the north-star document; the
-repository does not exist yet — no push was made in M1.)
+points at the repository home, `https://github.com/sektronium/selektron`.)
 
 CWE mapping rationale (defensible, standard MITRE CWEs; per-instance CWEs
 may be narrower than the rule default — see `cwe_for_deny_kind`):
@@ -653,8 +684,11 @@ may be narrower than the rule default — see `cwe_for_deny_kind`):
 ## 3. Policy schema v1 (JSON)
 
 `policy_version` is required; every other field is optional.
-`deny_unknown_fields` on every struct. `allow_tools` absent = all tools
-allowed except `deny_tools`.
+`deny_unknown_fields` on every struct. `allow_tools` absent with
+`deny_tools`/`tool_rules` configured = gated only by those (folded
+matching, SLK-10); a policy with no gate at all denies every tool at
+stage 2 unless it sets `"permissive_allow_all_tools": true` (SLK-10
+explicit opt-in; denial at evaluation time, not a load error).
 
 ```json
 {
@@ -681,9 +715,10 @@ Notes for M2:
   for a full match.
 - `numeric_bounds` endpoints are JSON numbers; `min <= max` is enforced at
   load; both endpoints must be finite.
-- Selectors use `a.b[0].c` form (see §2.3). A selector that addresses a
-  missing field is skipped for that rule (absent optional field), except
-  that a missing field is never an error.
+- Selectors use `a.b[0].c` / `a[*].c` form (see §2.3). A selector that
+  addresses a missing field is skipped for that rule (absent optional
+  field), unless listed in `required_fields`, which denies
+  `MissingRequired` at stage 5 when it does not resolve on every branch.
 - Deep selectors in `string_patterns` / `numeric_bounds` are evaluated by
   walking the args object; `path_prefixes` / `forbid_dotdot` /
   `check_urls_for_ssrf` apply to fields by last-segment name (`path`,
@@ -757,22 +792,26 @@ non-empty tool names; no duplicate tool names.
    segment) at any depth; SSRF checks apply to fields named `url` /
    `host` / `hostname` / `endpoint` / `uri`. Other fields are covered by
    `string_patterns` / `numeric_bounds`.
-5. **DNS hostnames are not denied by the core SSRF check** (no offline
-   resolution); only IP literals (incl. hex/octal/decimal forms) and
-   `localhost` are. M2's transport layer must resolve and re-check.
+5. **Internal/metadata DNS hostnames are denied lexically** (SLK-08;
+   see §2.3.2), and `allowed_hosts` bounds which hosts may pass at all.
+   The gate still never resolves DNS: an allowed name can resolve or
+   rebind to an internal address on the server, so M2's transport
+   layer must resolve, re-check, and pin.
 6. **Depth convention**: `MAX_JSON_DEPTH = 64` means at most 64 levels of
    nesting (a scalar has depth 0); 64 nested arrays parse, 65 are
    rejected, in both the parser and the canonicalizer.
-7. **Numbers are `f64` throughout** (JCS/ECMAScript semantics). For
-   serde interop, integral values with |n| < 2^53 are emitted as integer
-   JSON numbers by `json_to_serde` so `policy_version`/`manifest_version`
-   deserialize; canonical digests always go through `f64` and are
-   unaffected.
-8. **SARIF `informationUri`** points at the planned repository home from
-   the north-star document; the repository does not exist yet.
-9. **CLI placeholder** has no dependencies (M2 re-adds `selektron-core`,
-   `clap`, `ureq`); it prints `selektron-cli: not yet implemented` to
-   stderr and exits 4.
+7. **Numbers are `f64`, plus exact `BigInt` literals beyond 2^53**
+   (JCS/ECMAScript semantics for `Number`). For serde interop, integral
+   values with |n| < 2^53 are emitted as integer JSON numbers by
+   `json_to_serde` so `policy_version`/`manifest_version` deserialize.
+   `jsonlatch`'s default canonicalization is strict RFC 8785 (a `BigInt`
+   serializes as the double it rounds to); selektron pin/tool digests use
+   the explicit verbatim opt-in instead, so spellings of the same double
+   beyond 2^53 digest differently by design.
+8. **SARIF `informationUri`** points at the repository home,
+   `https://github.com/sektronium/selektron`.
+9. **CLI** is implemented (`intake`/`audit`/`ssrf`/`hygiene`); the M1
+   placeholder described in earlier drafts no longer exists.
 
 ## 7. M2 addendum (2026-12-07)
 
@@ -804,7 +843,7 @@ document and fixed in M2 (no public API changed, no signature changed):
 
 ---
 
-## 8. Post-audit hardening addendum (v0.1.0, 2026-12-07)
+## 8. Post-audit hardening addendum (v0.1.1, 2026-12-07)
 
 All additions below preserve backwards compatibility with policy schema v1
 and manifest schema v1, and are re-exported at the crate root of
@@ -937,7 +976,7 @@ pub fn redact_tool_name(raw_name: &str) -> String;
   redacts secret-bearing tool names in all 5 output artifacts.
 
 
-### 8.5 Release-ready API addendum (v0.1.0, v7–v15, 2026-12-09)
+### 8.5 Release-ready API addendum (v0.1.1, v7–v15, 2026-12-09)
 
 - **MSRV & SemVer stability:** `rust-version = "1.88"` declared in workspace
   and inherited by all three crates. `#[non_exhaustive]` added to `IpClass`,
@@ -993,11 +1032,22 @@ impl ManifestIndex {
 - **Indexed, in-place owned, and zero-DOM tape policy evaluation (`selektron_core::policy`, re-exported at root):**
 
 ```rust
+// SLK-17: forwardable argument bytes with reserved keys removed.
+// Only obtainable from an Allow verdict; forward these bytes, never
+// the original wire JSON.
+pub struct SanitizedArgs { /* opaque */ }
+impl SanitizedArgs {
+    pub fn as_str(&self) -> &str;
+    pub fn as_bytes(&self) -> &[u8];
+    pub fn into_string(self) -> String;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapeVerdict {
     Allow {
         digest: Option<String>,
         has_reserved_keys: bool,
+        sanitized_args: SanitizedArgs,
     },
     Deny {
         reason: DenyReason,
@@ -1010,6 +1060,30 @@ impl TapeVerdict {
     pub fn is_allow(&self) -> bool;
     pub fn digest(&self) -> Option<&str>;
     pub fn has_reserved_keys(&self) -> bool;
+    pub fn sanitized_args(&self) -> Option<&SanitizedArgs>;
+}
+
+// SLK-17 embeddable evaluator: construction requires a pin manifest
+// or an explicit opt-out; there is no silent stage-3 skip. With a
+// manifest, evaluating without a tool definition denies ToolNotPinned.
+pub struct EvaluatorBuilder { /* opaque */ }
+impl EvaluatorBuilder {
+    pub fn new(policy: Policy) -> Self;
+    pub fn manifest(self, manifest: Manifest) -> Self;
+    pub fn allow_unpinned_tools_explicit_opt_out(self) -> Self;
+    pub fn build(self) -> Result<EmbeddedEvaluator, CoreError>;
+}
+pub struct EmbeddedEvaluator { /* opaque, Send + Sync */ }
+impl EmbeddedEvaluator {
+    pub fn builder(policy: Policy) -> EvaluatorBuilder;
+    pub fn pin_check_enabled(&self) -> bool;
+    pub fn manifest(&self) -> Option<&Manifest>;
+    pub fn evaluate(&self, tool_name: &str, args: &JsonValue,
+                    tool_definition: Option<&ToolDefinition>) -> Decision;
+    pub fn evaluate_json(&self, tool_name: &str, args_json: &str,
+                         tool_definition: Option<&ToolDefinition>) -> Decision;
+    pub fn evaluate_tape(&self, tool_name: &str, tape: &JsonTape<'_>,
+                         tool_definition: Option<&ToolDefinition>) -> TapeVerdict;
 }
 
 impl CompiledPolicy {

@@ -8,6 +8,18 @@
 # Intent: releases are immutable. If a release for the tag already exists,
 # this workflow fails closed instead of overwriting assets — cut a new
 # patch version instead.
+#
+# SLK-14: build and publication are separate jobs. The build job runs
+# cargo with NO write permissions (contents: read only, checkout without
+# persisted credentials), so compromised build code/dependencies cannot
+# use a write token. Only the publish job — which runs no build code,
+# just downloads the already-built artifact, re-verifies SHA256SUMS,
+# attests it and creates the release — holds contents/id-token/
+# attestations: write. Limit: the artifact crosses between jobs via
+# GitHub artifact storage; SHA256SUMS travels with it, so the publish
+# re-verification detects corruption, not a fully substituted artifact
+# pair — the trust anchor is the artifact storage access control plus
+# the attestation binding the published digests to this workflow run.
 name: Release
 
 on:
@@ -21,13 +33,15 @@ on:
         type: string
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
-  build-and-release:
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - name: Resolve tag
         id: tag
@@ -52,15 +66,30 @@ jobs:
         with:
           ref: ${{ steps.tag.outputs.tag }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Fail if the release already exists (immutable releases)
+      - name: Guard tag matches workspace version
         env:
           TAG: ${{ steps.tag.outputs.tag }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            echo "::error::Release ${TAG} already exists. Releases are immutable; cut a new version instead."
+          version="$(awk '
+            /^\[workspace\.package\][[:space:]]*$/ { in_section = 1; next }
+            /^\[/ { in_section = 0 }
+            in_section && /^version[[:space:]]*=[[:space:]]*"/ {
+              line = $0
+              sub(/^version[[:space:]]*=[[:space:]]*"/, "", line)
+              sub(/".*$/, "", line)
+              print line
+              exit
+            }
+          ' Cargo.toml)"
+          if [ -z "${version}" ]; then
+            echo "::error::Could not parse workspace version from Cargo.toml."
+            exit 1
+          fi
+          if [ "${TAG}" != "v${version}" ] && [[ "${TAG}" != "v${version}-"* ]]; then
+            echo "::error::Tag '${TAG}' does not match workspace version '${version}'; refusing to release a mismatched tree."
             exit 1
           fi
 
@@ -115,27 +144,72 @@ jobs:
         run: |
           set -euo pipefail
           dir="target/x86_64-unknown-linux-musl/release"
-          cp "${dir}/selektron" "${dir}/selektron-x86_64-unknown-linux-musl"
+          mkdir -p release-assets
+          cp "${dir}/selektron" "release-assets/selektron-x86_64-unknown-linux-musl"
           ver="${TAG#v}"
-          python3 scripts/generate_sbom.py Cargo.lock "${dir}/selektron-${TAG}-sbom.cdx.json" "${ver}"
-          (cd "${dir}" && sha256sum selektron-x86_64-unknown-linux-musl "selektron-${TAG}-sbom.cdx.json" > SHA256SUMS.txt)
-          cat "${dir}/SHA256SUMS.txt"
+          python3 scripts/generate_sbom.py Cargo.lock "release-assets/selektron-${TAG}-sbom.cdx.json" "${ver}"
+          (cd release-assets && sha256sum selektron-x86_64-unknown-linux-musl "selektron-${TAG}-sbom.cdx.json" > SHA256SUMS.txt)
+          cat "release-assets/SHA256SUMS.txt"
+
+      - name: Upload release assets for the publish job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: selektron-release-assets
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.build.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download release assets built by the build job
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: selektron-release-assets
+          path: release-assets/
+
+      - name: Re-verify checksums of the downloaded artifact
+        run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+
+      - name: Fail if the release already exists (immutable releases)
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "::error::Release ${TAG} already exists. Releases are immutable; cut a new version instead."
+            exit 1
+          fi
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
-            target/x86_64-unknown-linux-musl/release/selektron-x86_64-unknown-linux-musl
-            target/x86_64-unknown-linux-musl/release/selektron-*-sbom.cdx.json
+            release-assets/selektron-x86_64-unknown-linux-musl
+            release-assets/selektron-*-sbom.cdx.json
 
       - name: Create release
         env:
-          TAG: ${{ steps.tag.outputs.tag }}
+          TAG: ${{ needs.build.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           target="$(git rev-list -n 1 "${TAG}")"
           gh release create "${TAG}" --target "${target}" --title "selektron ${TAG}" --generate-notes \
-            "target/x86_64-unknown-linux-musl/release/selektron-x86_64-unknown-linux-musl" \
-            "target/x86_64-unknown-linux-musl/release/selektron-${TAG}-sbom.cdx.json" \
-            "target/x86_64-unknown-linux-musl/release/SHA256SUMS.txt"
+            "release-assets/selektron-x86_64-unknown-linux-musl" \
+            "release-assets/selektron-${TAG}-sbom.cdx.json" \
+            "release-assets/SHA256SUMS.txt"

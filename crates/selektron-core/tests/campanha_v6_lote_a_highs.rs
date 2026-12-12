@@ -103,7 +103,13 @@ fn w1_high3_empty_0x_hex_in_any_ipv4_part_denied_with_controls() {
         );
     }
     // Negative controls: real DNS labels starting with `0x` stay ALLOW.
-    for benign in ["http://0xx/", "http://0xg/", "http://8.8.8.8/"] {
+    // Correção de spec SLK-08: single-label hosts (`0xx`, `0xg`) now DENY
+    // as search-domain/internal names; controls use dotted form.
+    for benign in [
+        "http://0xx.example.com/",
+        "http://0xg.example.com/",
+        "http://8.8.8.8/",
+    ] {
         assert!(
             eval(&e, "fetch", &format!(r#"{{"url":"{benign}"}}"#)).is_allow(),
             "control {benign:?} must ALLOW"
@@ -128,10 +134,12 @@ fn w1_r2_m1_etc_hosts_loopback_aliases_denied_with_controls() {
             "W1-R2-M1 {alias:?} must DENY"
         );
     }
+    // Correção de spec SLK-08: single-label `notlocalhost`/`localhostx`
+    // now DENY as search-domain/internal names; dotted forms stay ALLOW.
     for benign in [
         "http://sub.ip6-localhost/",
-        "http://notlocalhost/",
-        "http://localhostx/",
+        "http://notlocalhost.example.com/",
+        "http://localhostx.example.com/",
     ] {
         assert!(
             eval(&e, "fetch", &format!(r#"{{"url":"{benign}"}}"#)).is_allow(),
@@ -381,14 +389,17 @@ fn f_w3_p04_manifest_index_o1_lookup_matches_linear_semantics() {
             name: format!("tool_{i:04}"),
             description: "desc".to_string(),
             input_schema: schema.clone(),
+            extra_fields: selektron_core::JsonValue::Object(Vec::new()),
         };
         let d = tool_digest(&def).unwrap();
         pins.push(pin_from_definition(&def, &d));
         defs.push(def);
     }
     let manifest = Manifest {
-        manifest_version: 1,
+        // SLK-06 spec correction: manifest schema is now v2.
+        manifest_version: selektron_core::MANIFEST_VERSION,
         tools: pins,
+        surface: Default::default(),
     };
     let idx = manifest.index();
     assert!(idx.contains_name("tool_0499"));

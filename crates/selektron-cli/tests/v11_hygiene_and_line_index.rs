@@ -23,7 +23,7 @@ fn tmpdir(tag: &str) -> PathBuf {
 #[test]
 fn v11_hygiene_oncelock_detects_planted_local_path_and_keeps_clean_files_clean() {
     let dir = tmpdir("hyg_once");
-    std::fs::write(dir.join("Cargo.toml"), "[package]\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nversion = \"0.1.1\"\n").unwrap();
     std::fs::write(
         dir.join("LICENSE"),
         "Apache License\nVersion 2.0, January 2004\nEND OF TERMS AND CONDITIONS\nAPPENDIX\n",
@@ -99,6 +99,10 @@ fn v11_indexed_line_anchors_pinpoint_tool_lines_in_sarif_and_findings() {
             out_dir.to_str().unwrap(),
             "--fail-on",
             "high",
+            // SLK-03: passive by default; opt read_file in so the
+            // call-triggered rug pull fires and drift is detected.
+            "--probe-tool",
+            "read_file",
         ])
         .output()
         .unwrap();

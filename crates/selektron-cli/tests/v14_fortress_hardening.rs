@@ -22,7 +22,7 @@ fn tmpdir(tag: &str) -> PathBuf {
 #[test]
 fn v14_hygiene_detects_expanded_provider_secrets_and_emails_zero_alloc() {
     let dir = tmpdir("hyg_v14");
-    std::fs::write(dir.join("Cargo.toml"), "[package]\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nversion = \"0.1.1\"\n").unwrap();
     std::fs::write(
         dir.join("LICENSE"),
         "Apache License\nVersion 2.0, January 2004\nEND OF TERMS AND CONDITIONS\nAPPENDIX\n",

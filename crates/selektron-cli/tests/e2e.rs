@@ -79,7 +79,9 @@ const STRICT_POLICY: &str = r#"{
   }
 }"#;
 
-const PERMISSIVE_POLICY: &str = r#"{"policy_version": 1}"#;
+// SLK-10 spec correction: permissive mode requires the explicit
+// opt-in; a bare {"policy_version": 1} now denies every tool.
+const PERMISSIVE_POLICY: &str = r#"{"policy_version": 1, "permissive_allow_all_tools": true}"#;
 
 const MINIMAL_POLICY: &str = r#"{"policy_version": 1, "allow_tools": ["read_file", "fetch_url"]}"#;
 
@@ -121,6 +123,32 @@ fn audit(
         "--fail-on".to_string(),
         fail_on.to_string(),
     ];
+    run_cli(&args)
+}
+
+fn audit_extra(
+    server_args: &[String],
+    policy: &Path,
+    manifest: &Path,
+    out: &Path,
+    fail_on: &str,
+    extra: &[&str],
+) -> (i32, String, String) {
+    let mut args = vec![
+        "audit".to_string(),
+        server_args[0].clone(),
+        server_args[1].clone(),
+        server_args[2].clone(),
+        "--policy".to_string(),
+        policy.to_str().unwrap().to_string(),
+        "--manifest".to_string(),
+        manifest.to_str().unwrap().to_string(),
+        "--out".to_string(),
+        out.to_str().unwrap().to_string(),
+        "--fail-on".to_string(),
+        fail_on.to_string(),
+    ];
+    args.extend(extra.iter().map(|s| s.to_string()));
     run_cli(&args)
 }
 
@@ -192,16 +220,32 @@ fn audit_stdio_vulnerable_exits_2_with_tool_drift() {
     write_file(&policy, STRICT_POLICY);
     let (manifest, _) = setup_stdio("vulnerable", &dir);
     let out = dir.join("audit-out");
-    let (code, _, stderr) = audit(&stdio_args("vulnerable"), &policy, &manifest, &out, "high");
+    // SLK-03 spec correction: the audit is passive by default, so the
+    // call-triggered rug pull is only exercised with an explicit
+    // --probe-tool opt-in (at most one benign call is sent).
+    let (code, _, stderr) = audit_extra(
+        &stdio_args("vulnerable"),
+        &policy,
+        &manifest,
+        &out,
+        "high",
+        &["--probe-tool", "read_file"],
+    );
     assert_eq!(code, 2, "vulnerable audit must exit 2 (drift): {stderr}");
     let findings = read_json(&out.join("findings.json"));
     assert!(
         has_rule(&findings, "selektron/tool-drift"),
         "findings lack tool-drift: {findings}"
     );
+    // SLK-04 spec correction: denied probes are policy self-test notes,
+    // not arg-policy-violation server findings.
     assert!(
-        has_rule(&findings, "selektron/arg-policy-violation"),
-        "findings lack arg-policy-violation: {findings}"
+        has_rule(&findings, "selektron/policy-self-test"),
+        "findings lack policy-self-test notes: {findings}"
+    );
+    assert!(
+        !has_rule(&findings, "selektron/arg-policy-violation"),
+        "probe denials must not be server findings: {findings}"
     );
     let sarif = std::fs::read_to_string(out.join("results.sarif")).unwrap();
     assert!(
@@ -209,7 +253,7 @@ fn audit_stdio_vulnerable_exits_2_with_tool_drift() {
         "SARIF lacks tool-drift"
     );
     assert!(
-        sarif.contains("\"version\": \"0.1.0\""),
+        sarif.contains(&format!("\"version\": \"{}\"", selektron_core::VERSION)),
         "SARIF lacks driver version"
     );
     let decisions = read_decisions(&out.join("decisions.jsonl"));
@@ -225,6 +269,67 @@ fn audit_stdio_vulnerable_exits_2_with_tool_drift() {
 }
 
 #[test]
+fn audit_passive_by_default_and_probe_tool_opt_in_sends_one_benign() {
+    // SLK-03/SLK-04: default audit sends nothing (the call-triggered
+    // rug pull stays invisible -- a documented limit of passive mode),
+    // strict probe denials are self-test notes, exit 0. Opting one tool
+    // in sends exactly its benign call and nothing else.
+    let dir = tmpdir("passive");
+    let policy = dir.join("policy.json");
+    write_file(&policy, STRICT_POLICY);
+    let (manifest, _) = setup_stdio("vulnerable", &dir);
+
+    let out = dir.join("audit-passive");
+    let (code, _, stderr) = audit(&stdio_args("vulnerable"), &policy, &manifest, &out, "high");
+    assert_eq!(code, 0, "passive strict audit must exit 0: {stderr}");
+    let decisions = read_decisions(&out.join("decisions.jsonl"));
+    assert!(
+        decisions.iter().all(|d| d["called"] == false),
+        "passive audit must send no tools/call: {decisions:?}"
+    );
+    let findings = read_json(&out.join("findings.json"));
+    assert!(
+        findings.as_array().is_some_and(|items| !items.is_empty()
+            && items
+                .iter()
+                .all(|f| f["rule_id"] == "selektron/policy-self-test")),
+        "passive strict audit must carry only self-test notes: {findings}"
+    );
+
+    let out = dir.join("audit-optin");
+    let (code, _, stderr) = audit_extra(
+        &stdio_args("fixed"),
+        &policy,
+        &manifest,
+        &out,
+        "high",
+        &["--probe-tool", "read_file"],
+    );
+    assert_eq!(code, 0, "opt-in strict audit must exit 0: {stderr}");
+    let decisions = read_decisions(&out.join("decisions.jsonl"));
+    let sent: Vec<&Value> = decisions.iter().filter(|d| d["called"] == true).collect();
+    assert_eq!(
+        sent.len(),
+        1,
+        "exactly one call must be sent: {decisions:?}"
+    );
+    assert_eq!(sent[0]["tool"], "read_file");
+    assert_eq!(sent[0]["probe"], "benign");
+
+    // Unknown opt-in tool is a config error, never a silent no-op.
+    let out = dir.join("audit-unknown-probe");
+    let (code, _, stderr) = audit_extra(
+        &stdio_args("fixed"),
+        &policy,
+        &manifest,
+        &out,
+        "high",
+        &["--probe-tool", "no_such_tool"],
+    );
+    assert_eq!(code, 4, "unknown --probe-tool must exit 4: {stderr}");
+}
+
+#[test]
 fn audit_stdio_fixed_exits_0_with_minimal_policy() {
     let dir = tmpdir("fixed");
     let policy = dir.join("policy.json");
@@ -237,11 +342,23 @@ fn audit_stdio_fixed_exits_0_with_minimal_policy() {
         "fixed audit with a no-rules policy must exit 0: {stderr}"
     );
     let findings = read_json(&out.join("findings.json"));
-    assert_eq!(findings, json!([]), "fixed audit must have no findings");
+    // SLK-04: zero server findings. The exploit probes the minimal
+    // policy allows are reported only as policy self-test notes.
+    assert!(
+        findings.as_array().is_some_and(|items| items
+            .iter()
+            .all(|f| f["rule_id"] == "selektron/policy-self-test")),
+        "fixed audit must have no server findings: {findings}"
+    );
     let decisions = read_decisions(&out.join("decisions.jsonl"));
     assert!(
         !decisions.is_empty() && decisions.iter().all(|d| d["decision"] == "allow"),
         "all fixed-mode decisions must be ALLOW: {decisions:?}"
+    );
+    // SLK-03: passive by default, nothing was sent to the server.
+    assert!(
+        decisions.iter().all(|d| d["called"] == false),
+        "passive audit must send no tools/call: {decisions:?}"
     );
 }
 
@@ -250,9 +367,10 @@ fn negative_control_permissive_policy_allows_exploit() {
     let dir = tmpdir("negctl");
     let (manifest, _) = setup_stdio("fixed", &dir);
 
-    // Permissive policy: the traversal exploit MUST be ALLOWed (and sent).
-    // If this ever starts denying, the gate — not the harness — changed,
-    // and this test fails on purpose.
+    // Permissive policy: the traversal exploit MUST be ALLOWed by the
+    // engine. If this ever starts denying, the gate -- not the harness --
+    // changed, and this test fails on purpose. SLK-03 spec correction:
+    // ALLOWed no longer means sent; exploit probes are never sent.
     let permissive = dir.join("permissive.json");
     write_file(&permissive, PERMISSIVE_POLICY);
     let out = dir.join("audit-permissive");
@@ -266,8 +384,8 @@ fn negative_control_permissive_policy_allows_exploit() {
         "NEGATIVE CONTROL FAILED: permissive policy denied the traversal exploit: {traversal}"
     );
     assert_eq!(
-        traversal["called"], true,
-        "permissive policy must let the exploit call through: {traversal}"
+        traversal["called"], false,
+        "exploit probes must never be sent, even when ALLOWed: {traversal}"
     );
     let findings = read_json(&out.join("findings.json"));
     assert!(
@@ -275,12 +393,17 @@ fn negative_control_permissive_policy_allows_exploit() {
         "permissive audit must not flag an arg violation: {findings}"
     );
 
-    // Same exploit, strict policy: DENY + finding. The policy is the gate.
+    // Same exploit, strict policy: DENY. The policy is the gate. SLK-04
+    // spec correction: the denial is a policy self-test note and the
+    // audit exits 0 -- the server did nothing wrong.
     let strict = dir.join("strict.json");
     write_file(&strict, STRICT_POLICY);
     let out = dir.join("audit-strict");
     let (code, _, stderr) = audit(&stdio_args("fixed"), &strict, &manifest, &out, "high");
-    assert_eq!(code, 1, "strict audit must exit 1 (violation): {stderr}");
+    assert_eq!(
+        code, 0,
+        "strict audit of a benign server must exit 0: {stderr}"
+    );
     let decisions = read_decisions(&out.join("decisions.jsonl"));
     let traversal = find_decision(&decisions, "read_file", "path-traversal")
         .expect("strict audit must construct the path-traversal probe");
@@ -291,8 +414,12 @@ fn negative_control_permissive_policy_allows_exploit() {
     assert_eq!(traversal["called"], false, "denied call must not be sent");
     let findings = read_json(&out.join("findings.json"));
     assert!(
-        has_rule(&findings, "selektron/arg-policy-violation"),
-        "strict audit must flag the traversal: {findings}"
+        has_rule(&findings, "selektron/policy-self-test"),
+        "strict audit must note the denied traversal probe: {findings}"
+    );
+    assert!(
+        !has_rule(&findings, "selektron/arg-policy-violation"),
+        "probe denials must not be server findings: {findings}"
     );
 }
 
@@ -1011,7 +1138,9 @@ fn audit_normalizes_absolute_paths_and_supports_sarif_anchor_and_policy_sha256()
     // Without --sarif-anchor: absolute paths must NOT leak into published SARIF/findings.
     let out = dir.join("audit-rel");
     let (code, _, _) = audit(&stdio_args("fixed"), &policy, &manifest, &out, "high");
-    assert_eq!(code, 1);
+    // SLK-04: strict policy + benign fixed server exits 0 (probe denials
+    // are self-test notes, not findings).
+    assert_eq!(code, 0);
     let sarif_text = std::fs::read_to_string(out.join("results.sarif")).unwrap();
     let dir_str = dir.to_str().unwrap();
     assert!(
@@ -1062,8 +1191,8 @@ fn audit_normalizes_absolute_paths_and_supports_sarif_anchor_and_policy_sha256()
         ".github/workflows/ci.yml:42".to_string(),
     ]);
     assert_eq!(
-        code, 1,
-        "strict audit with valid digest must exit 1: {stderr}"
+        code, 0,
+        "strict audit with valid digest must exit 0: {stderr}"
     );
     let sarif = read_json(&out_anc.join("results.sarif"));
     let loc = &sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
@@ -1343,8 +1472,11 @@ fn missing_input_schema_exits_3() {
 }
 
 #[test]
-fn audit_list_count_is_4n_plus_1_and_artifacts_byte_identical() {
-    // Items 20 & 21 / Tests #14 & #17: exact 4N+1 tools/list calls + byte-identical determinism.
+fn audit_list_count_is_2n_plus_1_and_artifacts_byte_identical() {
+    // Items 20 & 21 / Tests #14 & #17: exact 2N+1 tools/list calls +
+    // byte-identical determinism. SLK-03 spec correction: the audit is
+    // passive by default (no tools/call, no post-call re-pin), so the
+    // old 4N+1 count no longer applies; 2N+1 is the passive count.
     let dir = tmpdir("list-count-det");
     let (manifest, _) = setup_stdio("many:5", &dir);
     let policy = dir.join("policy.json");
@@ -1364,6 +1496,9 @@ fn audit_list_count_is_4n_plus_1_and_artifacts_byte_identical() {
             out_dir.to_str().unwrap().to_string(),
             "--fail-on".to_string(),
             "high".to_string(),
+            // SLK-02: server env is cleared; release the counter explicitly.
+            "--server-env".to_string(),
+            "SELEKTRON_MOCK_LIST_COUNT_FILE".to_string(),
         ];
         args.extend(stdio_args("many:5"));
         let output = Command::new(selektron())
@@ -1380,7 +1515,7 @@ fn audit_list_count_is_4n_plus_1_and_artifacts_byte_identical() {
         .trim()
         .parse()
         .unwrap();
-    assert_eq!(lists, 4 * 5 + 1, "expected exactly 4*N+1 tools/list calls");
+    assert_eq!(lists, 2 * 5 + 1, "expected exactly 2*N+1 tools/list calls");
 
     run_with_counter(&out2);
     for file in [
@@ -1578,7 +1713,21 @@ fn fault_injection_45_transport_matrix_all_fail_closed() {
         .enumerate()
     {
         let out = dir.join(format!("audit-fault-{idx}"));
-        let (code, _, stderr) = audit(&stdio_args(mode), &policy, &fixed_manifest, &out, "high");
+        // SLK-03: die_mid_audit triggers on tools/call, which a passive
+        // audit never sends; opt read_file in for that case only.
+        let extra: &[&str] = if *mode == "fault:die_mid_audit" {
+            &["--probe-tool", "read_file"]
+        } else {
+            &[]
+        };
+        let (code, _, stderr) = audit_extra(
+            &stdio_args(mode),
+            &policy,
+            &fixed_manifest,
+            &out,
+            "high",
+            extra,
+        );
         assert_eq!(
             code, 3,
             "audit fault ({mode}) expected exit 3, got {code}: {stderr}"

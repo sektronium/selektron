@@ -16,6 +16,6 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         (Err(_), Err(_)) => {}
-        (d, t) => panic!("DOM/Tape disagreement: dom={d:?} tape={t:?}"),
+        (d, t) => panic!("DOM/Tape disagreement: dom_ok={} tape_ok={}", d.is_ok(), t.is_ok()),
     }
 });

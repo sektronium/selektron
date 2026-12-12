@@ -2813,6 +2813,8 @@ mod tests {
             let full_pem = pem_lines.join("\n");
             assert_eq!(redact_secrets(&full_pem), "[REDACTED]");
         }
+        // Real-key check spawns openssl: unavailable under Miri isolation.
+        #[cfg(not(miri))]
         if let Ok(output) = std::process::Command::new("openssl")
             .args(["genrsa", "2048"])
             .output()

@@ -22,7 +22,7 @@ ureq = { version = "2", default-features = false, features = ["tls", "proxy-from
 # in the tree via ureq's `tls` feature; these are direct edges only, no
 # new crates enter the lockfile.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "0.26"
+webpki-roots = "1.0"
 rustls-pki-types = "1"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }

@@ -2136,7 +2136,19 @@ pub(crate) fn redact_secrets_cow(text: &str) -> std::borrow::Cow<'_, str> {
 
 #[must_use]
 pub fn redact_secrets(text: &str) -> String {
-    redact_secrets_cow(text).into_owned()
+    // Iterate to a fixpoint: a first pass can expose a new secret-shaped
+    // segment (e.g. redacting a long base64 run before `/Bearer...` makes
+    // the remainder match on its own), so a single pass is not idempotent.
+    // Bounded; each pass only removes text, so this converges quickly.
+    let mut current = redact_secrets_cow(text).into_owned();
+    for _ in 0..8 {
+        let next = redact_secrets_cow(&current).into_owned();
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
 }
 
 /// Zero-allocation borrow variant of [`redact_tool_name`] (V8-PERF).
@@ -2801,6 +2813,8 @@ mod tests {
             let full_pem = pem_lines.join("\n");
             assert_eq!(redact_secrets(&full_pem), "[REDACTED]");
         }
+        // Real-key check spawns openssl: unavailable under Miri isolation.
+        #[cfg(not(miri))]
         if let Ok(output) = std::process::Command::new("openssl")
             .args(["genrsa", "2048"])
             .output()

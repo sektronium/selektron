@@ -369,9 +369,10 @@ Each is a finding for the next milestone, not a silent behavior.
   hand-rolled protobuf framing over `std` TCP (no `protoc`, no gRPC/HTTP2),
   and has **no** proven wire compatibility against a live `agentgateway`.
 - **Pre-publication gates.**
-  `selektron` currently depends on sibling `netlatch-ip`, `jsonlatch`, and
-  `latticelatch` (`0.1.1`) via local `path` edges; standalone CI/publication
-  requires switching those edges to registry versions. GitHub Action download
+  `selektron` currently pins sibling `netlatch-ip`, `jsonlatch`, and
+  `latticelatch` (`0.1.1`) via Git tags (`v0.1.1`, allowlisted in `deny.toml`);
+  publishing `selektron-*` to crates.io requires publishing those three crates
+  to crates.io and switching to registry version requirements. GitHub Action download
   and OIDC attestation paths have passed offline (`20/20` in
   `scripts/smoke-action-ref.sh`) but have not yet executed on a live GitHub
   runner.

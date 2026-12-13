@@ -72,6 +72,24 @@ def bom_ref(pkg: dict) -> str:
     return f"pkg:cargo/{pkg['name']}@{pkg['version']}"
 
 
+def read_workspace_version(manifest_path: Path) -> str:
+    in_pkg = False
+    for raw in manifest_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line == "[workspace.package]":
+            in_pkg = True
+            continue
+        if line.startswith("["):
+            in_pkg = False
+            continue
+        if in_pkg and line.startswith("version"):
+            _, _, rhs = line.partition("=")
+            val = rhs.strip().strip('"')
+            if val:
+                return val
+    raise SystemExit(f"generate_sbom: could not read [workspace.package].version from {manifest_path}")
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         print("usage: generate_sbom.py <Cargo.lock> <out.cdx.json> [version] [target]",
@@ -79,7 +97,6 @@ def main() -> int:
         return 2
     lock_path = Path(sys.argv[1])
     out_path = Path(sys.argv[2])
-    version = sys.argv[3] if len(sys.argv) >= 4 else "0.1.0"
     target = sys.argv[4] if len(sys.argv) >= 5 else DEFAULT_TARGET
 
     manifest_path = lock_path.resolve().parent / "Cargo.toml"
@@ -87,6 +104,7 @@ def main() -> int:
         print(f"generate_sbom: no Cargo.toml next to {lock_path}; refusing to guess the tree",
               file=sys.stderr)
         return 1
+    version = sys.argv[3] if len(sys.argv) >= 4 else read_workspace_version(manifest_path)
 
     lock_bytes = lock_path.read_bytes()
     lock_sha = hashlib.sha256(lock_bytes).hexdigest()
@@ -129,6 +147,8 @@ def main() -> int:
         checksum = checksums.get((pkg["name"], pkg["version"]))
         if checksum:
             comp["hashes"] = [{"alg": "SHA-256", "content": checksum}]
+        elif isinstance(pkg.get("source"), str) and pkg["source"].startswith("git+"):
+            comp["externalReferences"] = [{"type": "vcs", "url": pkg["source"]}]
         if pkg_id in workspace:
             comp["properties"] = [{"name": "selektron:workspace-member", "value": "true"}]
         components.append(comp)

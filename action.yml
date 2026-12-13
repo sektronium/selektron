@@ -51,7 +51,7 @@ inputs:
     required: false
     default: ""
   manifest:
-    description: "Path to the pinned tool manifest (manifest_version 1) produced by 'selektron intake'. Defaults to 'selektron-out/manifest.json' to match out-dir (A-05)."
+    description: "Path to the pinned tool manifest (manifest_version 2) produced by 'selektron intake'. Defaults to 'selektron-out/manifest.json' to match out-dir (A-05)."
     required: false
     default: "selektron-out/manifest.json"
   out-dir:
@@ -104,7 +104,7 @@ runs:
         # Resolution/download/checksum logic (incl. the A-28 binary-path
         # guard) lives in the pinned tree so it is smoke-testable offline:
         # scripts/smoke-action-ref.sh. Inputs reach it via env: only.
-        "${ACTION_PATH}/scripts/resolve-binary.sh"
+        bash "${ACTION_PATH}/scripts/resolve-binary.sh"
 
     - name: Run selektron
       id: run
@@ -192,8 +192,7 @@ runs:
           fi
           args+=(--server-url "${INPUT_SERVER_URL}")
         elif [ -n "${INPUT_SERVER_COMMAND}" ]; then
-          read -r -a server_cmd <<< "${INPUT_SERVER_COMMAND}"
-          args+=(--server-command "${server_cmd[@]}")
+          args+=(--server-command "${INPUT_SERVER_COMMAND}")
         else
           args+=(--server-url "${INPUT_SERVER_URL}")
         fi

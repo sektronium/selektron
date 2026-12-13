@@ -110,8 +110,8 @@ jobs:
         run: |
           set -euo pipefail
           export TARGET_CC="musl-gcc"
-          export TARGET_CFLAGS="-ffile-prefix-map=${{ github.workspace }}=selektron -ffile-prefix-map=${CARGO_HOME:-$HOME/.cargo}/registry=cargo-registry"
-          export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=selektron --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=cargo-registry"
+          export TARGET_CFLAGS="-ffile-prefix-map=${{ github.workspace }}=selektron -ffile-prefix-map=${CARGO_HOME:-$HOME/.cargo}/registry=cargo-registry -ffile-prefix-map=${CARGO_HOME:-$HOME/.cargo}/git=cargo-git"
+          export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=selektron --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=cargo-registry --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/git=cargo-git"
           cargo build --release --locked --target x86_64-unknown-linux-musl
 
       - name: Verify no local paths in the binary
@@ -134,6 +134,10 @@ jobs:
           "${bin}" ssrf 8.8.8.8
           if "${bin}" ssrf 127.0.0.1; then
             echo "::error::ssrf 127.0.0.1 must exit non-zero (non-public)."
+            exit 1
+          fi
+          if "${bin}" ssrf 010.0.0.1; then
+            echo "::error::ssrf 010.0.0.1 must exit non-zero (octal/decimal private)."
             exit 1
           fi
           "${bin}" hygiene

@@ -4,7 +4,7 @@ mcp-name: io.github.sektronium/selektron
 
 [![CI](https://github.com/sektronium/selektron/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sektronium/selektron/actions/workflows/ci.yml)
 [![Published Release v0.1.0](https://img.shields.io/github/v/release/sektronium/selektron?label=published)](https://github.com/sektronium/selektron/releases/tag/v0.1.0)
-[![Candidate v0.1.1](https://img.shields.io/badge/candidate-v0.1.1-blue.svg)](CHANGELOG.md)
+[![Tag v0.1.1](https://img.shields.io/badge/main-v0.1.1-blue.svg)](CHANGELOG.md)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![MSRV: Rust 1.88](https://img.shields.io/badge/MSRV-Rust%201.88-orange.svg)](Cargo.toml)
 [![Unsafe: Forbidden](https://img.shields.io/badge/unsafe-forbid-brightgreen.svg)](Cargo.toml)
@@ -14,7 +14,7 @@ mcp-name: io.github.sektronium/selektron
 `selektron` inventories an MCP server (`stdio`, Streamable HTTP, or Legacy HTTP+SSE), pins its full surface (tools, schemas, extra fields, prompts, resources, resource templates, and `initialize` metadata) with RFC 8785 canonical SHA-256 digests (`manifest v2`), evaluates tool calls through a five-stage fail-closed policy engine, and enforces pins and policies both in CI (`audit`) and at runtime (`wrap`). Anything malformed, ambiguous, or out of bounds results in a deterministic `DENY` or structured error — never a silent `ALLOW`.
 
 > **Honest Scope & Release Status (`v0.1.1` unpublished consolidated candidate).**
-> The currently published release is **`v0.1.0`** (tag commit `40494e9`, Linux `x86_64` static musl binary). This tree is the **unpublished `v0.1.1` consolidated candidate** (`341/341` local workspace tests passing; `0` Clippy warnings; `0` `unsafe` blocks; `hygiene` exit `0`). Nothing in this tree has been committed, pushed, or published yet, and CI/Action release-download paths have been verified offline (`20/20` cases in `scripts/smoke-action-ref.sh`) but **not yet proven on a live GitHub runner**. `selektron` makes **no claim of compliance certification or full-program formal verification** (only scoped Kani harnesses exist in `netlatch-ip`). If this README ever conflicts with [`docs/LIMITS.md`](docs/LIMITS.md) or [`docs/SCOREBOARD.md`](docs/SCOREBOARD.md), those two documents win.
+> The currently published release is **`v0.1.0`** (tag commit `40494e9`, Linux `x86_64` static musl binary). The `v0.1.1` consolidated source tree is live on `main` (`341/341` local workspace tests passing; `0` Clippy warnings; `0` `unsafe` blocks; `hygiene` exit `0`), pinned to `v0.1.1` tags of `netlatch`, `jsonlatch`, and `latticelatch`. Prebuilt `v0.1.1` release assets and crates.io packages are pending green CI/Release runner runs; offline Action ref/attestation checks pass (`20/20` in `scripts/smoke-action-ref.sh`). `selektron` makes **no claim of compliance certification or full-program formal verification** (only scoped Kani harnesses exist in `netlatch-ip`). If this README ever conflicts with [`docs/LIMITS.md`](docs/LIMITS.md) or [`docs/SCOREBOARD.md`](docs/SCOREBOARD.md), those two documents win.
 
 ---
 

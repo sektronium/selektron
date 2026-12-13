@@ -6658,6 +6658,10 @@ mod tests {
 
     #[test]
     fn evaluate_200k_calls_no_growth() {
+        #[cfg(miri)]
+        const ITERS: usize = 100;
+        #[cfg(not(miri))]
+        const ITERS: usize = 100_000;
         // Item 21 / Test #19: sustained 200k evaluations (fast in-process soak, zero panics).
         let engine = policy(
             r#"{
@@ -6679,7 +6683,7 @@ mod tests {
         let url_bad = args(r#"{"url": "http://127.0.0.1/admin"}"#);
         let mut allows = 0usize;
         let mut denies = 0usize;
-        for i in 0..200_000usize {
+        for i in 0..ITERS * 2usize {
             let d = match i % 4 {
                 0 => engine.evaluate(&input("read_file", &parsed_ok)),
                 1 => engine.evaluate(&input("read_file", &parsed_bad)),
